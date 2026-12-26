@@ -9,13 +9,20 @@ import {
   getMemberLifecycle,
   lastDayOfMonth,
   pad2,
+  sortMembersByPriority,
+  toDateStr,
   type InvoiceItemRecord,
+  type MemberRecord,
+  type NotificationRecord,
   type PlanRecord,
 } from "@/lib/gym-helpers";
 import {
   DashboardOverview,
   type DashboardMetrics,
 } from "@/components/dashboard-overview";
+
+const MEMBER_SELECT =
+  "id, gym_id, reg_no, plan_id, full_name, father_husband_name, cnic, gender, phone, emergency_contact, address, join_date, registered_at, current_cycle_start, expiry_date, status, trainer_shift, class_enrolled, due_amount, registration_fee, grace_started_at, grace_ends_at, owner_decision_status, owner_decision_at, owner_decision_by, left_at, returned_at, created_at, plans(id, name, plan_type, duration_days, price)";
 
 export default async function ProtectedDashboard({
   searchParams,
@@ -151,10 +158,10 @@ export default async function ProtectedDashboard({
     { month: "long", year: "numeric", timeZone: "UTC" }
   );
 
-  const [memRes, ciRes, plansRes, payRes, expRes] = await Promise.all([
+  const [memRes, ciRes, plansRes, notifRes, payRes, expRes] = await Promise.all([
     supabase
       .from("members")
-      .select("status, expiry_date, owner_decision_status, due_amount")
+      .select(MEMBER_SELECT)
       .eq("gym_id", ctx.gym.id),
     supabase
       .from("check_ins")
@@ -166,6 +173,14 @@ export default async function ProtectedDashboard({
       .select("id, gym_id, name, plan_type, duration_days, price")
       .eq("gym_id", ctx.gym.id)
       .order("price", { ascending: true }),
+    supabase
+      .from("notifications")
+      .select(
+        "id, member_id, notification_type, channel, recipient_phone, message_body, status, dedupe_key, related_invoice_id, related_payment_id, sent_at"
+      )
+      .eq("gym_id", ctx.gym.id)
+      .order("sent_at", { ascending: false })
+      .limit(500),
     ctx.isOwner
       ? supabase
           .from("payments")
@@ -197,16 +212,26 @@ export default async function ProtectedDashboard({
   let pendingDecisionCount = 0;
   let keptActiveCount = 0;
   let totalDues = 0;
+  const followUpRaw: MemberRecord[] = [];
 
-  for (const m of memRes.data || []) {
+  for (const m of (memRes.data || []) as unknown as MemberRecord[]) {
     totalMembers += 1;
-    totalDues += Number(m.due_amount || 0);
+    const dueAmt = Number(m.due_amount || 0);
+    totalDues += dueAmt;
     const life = getMemberLifecycle(m, ctx.todayStr);
-    if (life.isInactive) inactiveCount += 1;
-    else if (life.state === "grace_period") graceCount += 1;
-    else if (life.state === "pending_decision") pendingDecisionCount += 1;
-    else if (life.state === "kept_active") keptActiveCount += 1;
-    else {
+
+    if (life.isInactive) {
+      inactiveCount += 1;
+    } else if (life.state === "grace_period") {
+      graceCount += 1;
+      followUpRaw.push(m);
+    } else if (life.state === "pending_decision") {
+      pendingDecisionCount += 1;
+      followUpRaw.push(m);
+    } else if (life.state === "kept_active") {
+      keptActiveCount += 1;
+      followUpRaw.push(m);
+    } else {
       activeCount += 1;
       if (life.state === "expiring_soon") {
         expiringSoonCount += 1;
@@ -214,14 +239,19 @@ export default async function ProtectedDashboard({
         else if (life.daysLeft === 1) expiringTomorrowCount += 1;
         else if (life.daysLeft === 2) expiringIn2DaysCount += 1;
       }
+      const hasExpiry = Boolean(toDateStr(m.expiry_date, ""));
+      if (dueAmt > 0 || (hasExpiry && life.daysLeft <= 7)) {
+        followUpRaw.push(m);
+      }
     }
   }
+
+  const followUpMembers = sortMembersByPriority(followUpRaw, ctx.todayStr);
 
   const uniqueTodayCheckIns = new Set(
     (ciRes.data || []).map((r) => r.member_id).filter(Boolean)
   ).size;
 
-  // Exact proportional allocation from invoice_items for combined invoices
   let gymRevenue = 0;
   let morningPtRevenue = 0;
   let morningClassRevenue = 0;
@@ -322,6 +352,8 @@ export default async function ProtectedDashboard({
       todayStr={ctx.todayStr}
       metrics={metrics}
       initialPlans={(plansRes.data || []) as PlanRecord[]}
+      followUpMembers={followUpMembers}
+      initialNotifications={(notifRes.data || []) as NotificationRecord[]}
     />
   );
 }
