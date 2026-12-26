@@ -26,7 +26,7 @@ import {
   formatCurrency,
   formatDateDMY,
   formatDateTimePKT,
-  ITEM_TYPE_LABELS,
+  parseOptionalAmount,
   PAYMENT_METHODS,
   toDateStr,
   type AuditLogRecord,
@@ -58,10 +58,21 @@ interface InvoicesWorkspaceProps {
   initialAuditLogs: AuditLogRecord[];
 }
 
-interface EditableItem {
-  item_type: InvoiceItemType;
+interface OtherLineDraft {
+  item_type?: InvoiceItemType;
   description: string;
   amount: string;
+}
+
+interface FeeFormState {
+  registration_fee: string;
+  gym_fee: string;
+  gym_label: string;
+  class_fee: string;
+  pt_fee: string;
+  pt_shift: "" | "morning" | "evening";
+  other_items: OtherLineDraft[];
+  discount_amount: string;
 }
 
 interface ToastState {
@@ -86,12 +97,236 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
-const DEFAULT_CREATE_ITEMS: EditableItem[] = [
-  { item_type: "registration", description: "Registration Fee", amount: "" },
-  { item_type: "gym", description: "Gym Membership Fee", amount: "" },
-  { item_type: "class_morning", description: "Morning Class Fee", amount: "" },
-  { item_type: "pt_morning", description: "Personal Training Fee", amount: "" },
-];
+function emptyFeeForm(): FeeFormState {
+  return {
+    registration_fee: "",
+    gym_fee: "",
+    gym_label: "Gym Membership Fee",
+    class_fee: "",
+    pt_fee: "",
+    pt_shift: "",
+    other_items: [],
+    discount_amount: "0",
+  };
+}
+
+function invoiceToFeeForm(inv: InvoiceRecord): FeeFormState {
+  const sourceItems = inv.invoice_items || [];
+  let regSum = 0;
+  let gymSum = 0;
+  let gymLabel = "Gym Membership Fee";
+  let hasGymLabel = false;
+  let classSum = 0;
+  let ptMorningSum = 0;
+  let ptEveningSum = 0;
+  const otherItems: OtherLineDraft[] = [];
+
+  for (const it of sourceItems) {
+    const amt = Number(it.amount || 0);
+    if (it.item_type === "registration") {
+      regSum += amt;
+    } else if (it.item_type === "gym") {
+      gymSum += amt;
+      if (!hasGymLabel && it.description?.trim()) {
+        gymLabel = it.description.trim();
+        hasGymLabel = true;
+      }
+    } else if (it.item_type === "class_morning") {
+      classSum += amt;
+    } else if (it.item_type === "pt_morning") {
+      ptMorningSum += amt;
+    } else if (it.item_type === "pt_evening") {
+      ptEveningSum += amt;
+    } else {
+      otherItems.push({
+        item_type: it.item_type,
+        description: it.description || "Other Fee",
+        amount: amt > 0 ? String(amt) : "",
+      });
+    }
+  }
+
+  if (sourceItems.length === 0 && Number(inv.subtotal || 0) > 0) {
+    gymSum = Number(inv.subtotal || 0);
+  }
+
+  let ptFee = "";
+  let ptShift: "" | "morning" | "evening" = "";
+  if (ptMorningSum > 0 && ptEveningSum > 0) {
+    ptFee = String(ptMorningSum);
+    ptShift = "morning";
+    otherItems.push({
+      item_type: "pt_evening",
+      description: "Personal Training Fee (Evening)",
+      amount: String(ptEveningSum),
+    });
+  } else if (ptEveningSum > 0) {
+    ptFee = String(ptEveningSum);
+    ptShift = "evening";
+  } else if (ptMorningSum > 0) {
+    ptFee = String(ptMorningSum);
+    ptShift = "morning";
+  }
+
+  return {
+    registration_fee: regSum > 0 ? String(regSum) : "",
+    gym_fee: gymSum > 0 ? String(gymSum) : "",
+    gym_label: gymLabel,
+    class_fee: classSum > 0 ? String(classSum) : "",
+    pt_fee: ptFee,
+    pt_shift: ptShift,
+    other_items: otherItems,
+    discount_amount: String(Number(inv.discount_amount || 0)),
+  };
+}
+
+function previewFeeFormTotals(form: FeeFormState) {
+  const reg = parseOptionalAmount(form.registration_fee);
+  const gym = parseOptionalAmount(form.gym_fee);
+  const cls = parseOptionalAmount(form.class_fee);
+  const pt = parseOptionalAmount(form.pt_fee);
+  const extras = form.other_items.reduce((s, it) => {
+    const p = parseOptionalAmount(it.amount);
+    return s + (p.invalid ? 0 : p.value);
+  }, 0);
+  const subtotal =
+    (reg.invalid ? 0 : reg.value) +
+    (gym.invalid ? 0 : gym.value) +
+    (cls.invalid ? 0 : cls.value) +
+    (pt.invalid ? 0 : pt.value) +
+    extras;
+  const discount = Math.max(0, Number(form.discount_amount || 0));
+  return {
+    subtotal,
+    discount: Number.isFinite(discount) ? discount : 0,
+    total: Math.max(0, subtotal - (Number.isFinite(discount) ? discount : 0)),
+    ptValue: pt.invalid ? 0 : pt.value,
+  };
+}
+
+function buildItemsFromFeeForm(form: FeeFormState): {
+  items: Array<{
+    item_type: InvoiceItemType;
+    description: string;
+    amount: number;
+  }>;
+  error: string | null;
+  subtotal: number;
+  discount: number;
+  total: number;
+} {
+  const reg = parseOptionalAmount(form.registration_fee);
+  const gym = parseOptionalAmount(form.gym_fee);
+  const cls = parseOptionalAmount(form.class_fee);
+  const pt = parseOptionalAmount(form.pt_fee);
+
+  if (reg.invalid || gym.invalid || cls.invalid || pt.invalid) {
+    return {
+      items: [],
+      error: "Fee fields must be valid positive numbers, blank, or Nil.",
+      subtotal: 0,
+      discount: 0,
+      total: 0,
+    };
+  }
+
+  if (pt.value > 0 && form.pt_shift !== "morning" && form.pt_shift !== "evening") {
+    return {
+      items: [],
+      error: "Please choose Morning or Evening shift for Personal Training.",
+      subtotal: 0,
+      discount: 0,
+      total: 0,
+    };
+  }
+
+  const items: Array<{
+    item_type: InvoiceItemType;
+    description: string;
+    amount: number;
+  }> = [];
+
+  if (reg.value > 0) {
+    items.push({
+      item_type: "registration",
+      description: "Registration Fee",
+      amount: reg.value,
+    });
+  }
+  if (gym.value > 0) {
+    items.push({
+      item_type: "gym",
+      description: form.gym_label.trim() || "Gym Membership Fee",
+      amount: gym.value,
+    });
+  }
+  if (cls.value > 0) {
+    items.push({
+      item_type: "class_morning",
+      description: "Morning Class Fee",
+      amount: cls.value,
+    });
+  }
+  if (pt.value > 0) {
+    items.push({
+      item_type: form.pt_shift === "evening" ? "pt_evening" : "pt_morning",
+      description:
+        form.pt_shift === "evening"
+          ? "Personal Training Fee (Evening)"
+          : "Personal Training Fee (Morning)",
+      amount: pt.value,
+    });
+  }
+
+  for (const extra of form.other_items) {
+    const parsed = parseOptionalAmount(extra.amount);
+    if (parsed.invalid) {
+      return {
+        items: [],
+        error: "Other fee amount must be a valid positive number, blank, or Nil.",
+        subtotal: 0,
+        discount: 0,
+        total: 0,
+      };
+    }
+    if (parsed.value > 0) {
+      items.push({
+        item_type: extra.item_type || "other",
+        description: extra.description.trim() || "Other Fee",
+        amount: parsed.value,
+      });
+    }
+  }
+
+  const subtotal = items.reduce((s, it) => s + it.amount, 0);
+  const discount = Math.max(0, Number(form.discount_amount || 0));
+  if (!Number.isFinite(discount)) {
+    return {
+      items,
+      error: "Discount must be a valid number.",
+      subtotal,
+      discount: 0,
+      total: subtotal,
+    };
+  }
+  if (discount > subtotal) {
+    return {
+      items,
+      error: "Discount cannot exceed subtotal.",
+      subtotal,
+      discount,
+      total: 0,
+    };
+  }
+
+  return {
+    items,
+    error: null,
+    subtotal,
+    discount,
+    total: Math.max(0, subtotal - discount),
+  };
+}
 
 export function InvoicesWorkspace({
   gym,
@@ -130,26 +365,26 @@ export function InvoicesWorkspace({
   const [formError, setFormError] = useState("");
   const [toast, setToast] = useState<ToastState | null>(null);
 
+  // Create Combined Invoice Form
   const [createForm, setCreateForm] = useState({
     member_id: members[0]?.id || "",
     billing_date: todayStr,
-    discount_amount: "0",
     paid_amount: "",
     payment_method: "cash",
     notes: "",
     idempotency_key: "",
   });
-  const [createItems, setCreateItems] =
-    useState<EditableItem[]>(DEFAULT_CREATE_ITEMS);
+  const [createFees, setCreateFees] = useState<FeeFormState>(emptyFeeForm());
 
-  const [editItems, setEditItems] = useState<EditableItem[]>([]);
+  // Edit Invoice Form (matches Create layout)
+  const [editFees, setEditFees] = useState<FeeFormState>(emptyFeeForm());
   const [editForm, setEditForm] = useState({
-    discount_amount: "0",
     new_paid_amount: "",
     notes: "",
     reason: "",
   });
 
+  // Add Payment Form
   const [payForm, setPayForm] = useState({
     amount: "",
     paid_on: todayStr,
@@ -361,25 +596,15 @@ export function InvoicesWorkspace({
     };
   }, [payments, filteredInvoices, allTime, monthFilter]);
 
-  const calcDraftTotals = (items: EditableItem[], discountText: string) => {
-    const subtotal = items.reduce((s, it) => {
-      const n = Number(String(it.amount).replace(/,/g, "").trim());
-      return s + (Number.isFinite(n) && n > 0 ? n : 0);
-    }, 0);
-    const discount = Math.max(0, Number(discountText || 0));
-    return { subtotal, discount, total: Math.max(0, subtotal - discount) };
-  };
-
-  const createTotals = calcDraftTotals(createItems, createForm.discount_amount);
-  const editTotals = calcDraftTotals(editItems, editForm.discount_amount);
+  const createTotals = previewFeeFormTotals(createFees);
+  const editTotals = previewFeeFormTotals(editFees);
 
   const openCreateModal = () => {
     setFormError("");
-    setCreateItems(DEFAULT_CREATE_ITEMS.map((x) => ({ ...x })));
+    setCreateFees(emptyFeeForm());
     setCreateForm({
       member_id: members[0]?.id || "",
       billing_date: todayStr,
-      discount_amount: "0",
       paid_amount: "",
       payment_method: "cash",
       notes: "",
@@ -390,24 +615,8 @@ export function InvoicesWorkspace({
 
   const openEditModal = (inv: InvoiceRecord) => {
     setFormError("");
-    const items = (inv.invoice_items || []).map((it) => ({
-      item_type: it.item_type,
-      description: it.description,
-      amount: String(Number(it.amount || 0)),
-    }));
-    setEditItems(
-      items.length > 0
-        ? items
-        : [
-            {
-              item_type: "gym",
-              description: "Gym Membership Fee",
-              amount: String(inv.subtotal),
-            },
-          ]
-    );
+    setEditFees(invoiceToFeeForm(inv));
     setEditForm({
-      discount_amount: String(Number(inv.discount_amount || 0)),
       new_paid_amount: "",
       notes: inv.notes || "",
       reason: "",
@@ -431,32 +640,26 @@ export function InvoicesWorkspace({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError("");
-    const cleanItems = createItems
-      .map((it) => ({
-        item_type: it.item_type,
-        description: it.description.trim() || ITEM_TYPE_LABELS[it.item_type],
-        amount: Number(String(it.amount).replace(/,/g, "").trim() || 0),
-      }))
-      .filter((it) => Number.isFinite(it.amount) && it.amount > 0);
-
     if (!createForm.member_id) {
       setFormError("Please select a member.");
       return;
     }
-    if (cleanItems.length === 0) {
-      setFormError("Enter at least one fee amount greater than 0.");
+
+    const built = buildItemsFromFeeForm(createFees);
+    if (built.error) {
+      setFormError(built.error);
       return;
     }
-    if (createTotals.discount > createTotals.subtotal) {
-      setFormError("Discount cannot exceed subtotal.");
+    if (built.items.length === 0) {
+      setFormError("Enter at least one fee amount greater than 0.");
       return;
     }
 
     const paidNum =
       createForm.paid_amount.trim() === ""
-        ? createTotals.total
+        ? built.total
         : Math.max(0, Number(createForm.paid_amount));
-    if (!Number.isFinite(paidNum) || paidNum > createTotals.total) {
+    if (!Number.isFinite(paidNum) || paidNum > built.total) {
       setFormError("Amount paid cannot exceed grand total.");
       return;
     }
@@ -470,8 +673,8 @@ export function InvoicesWorkspace({
           action: "create_invoice",
           member_id: createForm.member_id,
           billing_date: createForm.billing_date,
-          items: cleanItems,
-          discount_amount: createTotals.discount,
+          items: built.items,
+          discount_amount: built.discount,
           paid_amount: paidNum,
           payment_method: createForm.payment_method,
           notes: createForm.notes,
@@ -520,20 +723,14 @@ export function InvoicesWorkspace({
     e.preventDefault();
     if (!editing) return;
     setFormError("");
-    const cleanItems = editItems
-      .map((it) => ({
-        item_type: it.item_type,
-        description: it.description.trim() || ITEM_TYPE_LABELS[it.item_type],
-        amount: Number(String(it.amount).replace(/,/g, "").trim() || 0),
-      }))
-      .filter((it) => Number.isFinite(it.amount) && it.amount >= 0);
 
-    if (cleanItems.length === 0) {
-      setFormError("Keep at least one line item.");
+    const built = buildItemsFromFeeForm(editFees);
+    if (built.error) {
+      setFormError(built.error);
       return;
     }
-    if (editTotals.discount > editTotals.subtotal) {
-      setFormError("Discount cannot exceed subtotal.");
+    if (built.items.length === 0) {
+      setFormError("Enter at least one fee amount greater than 0.");
       return;
     }
 
@@ -541,9 +738,9 @@ export function InvoicesWorkspace({
       editForm.new_paid_amount.trim() === ""
         ? editing.paid_amount
         : Math.max(0, Number(editForm.new_paid_amount));
-    if (effectivePaid > editTotals.total) {
+    if (!Number.isFinite(effectivePaid) || effectivePaid > built.total) {
       setFormError(
-        `Paid amount (${formatCurrency(effectivePaid)}) is higher than the new total (${formatCurrency(editTotals.total)}). Enter a corrected Paid Amount below.`
+        `Paid amount (${formatCurrency(effectivePaid)}) is higher than the new total (${formatCurrency(built.total)}). Enter a corrected Paid Amount below.`
       );
       return;
     }
@@ -556,8 +753,8 @@ export function InvoicesWorkspace({
         body: JSON.stringify({
           action: "update_invoice",
           invoice_id: editing.id,
-          items: cleanItems,
-          discount_amount: editTotals.discount,
+          items: built.items,
+          discount_amount: built.discount,
           notes: editForm.notes,
           new_paid_amount:
             editForm.new_paid_amount.trim() === "" ? null : effectivePaid,
@@ -1456,110 +1653,9 @@ export function InvoicesWorkspace({
               </Field>
             </div>
 
-            <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">Line Items</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCreateItems((prev) => [
-                      ...prev,
-                      { item_type: "other", description: "", amount: "" },
-                    ])
-                  }
-                  className="text-[11px] font-semibold text-emerald-500 hover:underline"
-                >
-                  + Add Line
-                </button>
-              </div>
-              {createItems.map((it, idx) => (
-                <div
-                  key={idx}
-                  className="grid grid-cols-12 gap-1.5 items-center"
-                >
-                  <select
-                    value={it.item_type}
-                    onChange={(e) => {
-                      const nextType = e.target.value as InvoiceItemType;
-                      setCreateItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx
-                            ? {
-                                ...row,
-                                item_type: nextType,
-                                description:
-                                  row.description || ITEM_TYPE_LABELS[nextType],
-                              }
-                            : row
-                        )
-                      );
-                    }}
-                    className="col-span-4 p-1.5 text-xs border rounded-md bg-background"
-                  >
-                    {(Object.keys(ITEM_TYPE_LABELS) as InvoiceItemType[]).map(
-                      (t) => (
-                        <option key={t} value={t}>
-                          {ITEM_TYPE_LABELS[t]}
-                        </option>
-                      )
-                    )}
-                  </select>
-                  <input
-                    value={it.description}
-                    onChange={(e) =>
-                      setCreateItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, description: e.target.value } : row
-                        )
-                      )
-                    }
-                    placeholder="Description"
-                    className="col-span-4 p-1.5 text-xs border rounded-md bg-background"
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    value={it.amount}
-                    onChange={(e) =>
-                      setCreateItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, amount: e.target.value } : row
-                        )
-                      )
-                    }
-                    placeholder="Rs"
-                    className="col-span-3 p-1.5 text-xs border rounded-md bg-background"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCreateItems((prev) =>
-                        prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev
-                      )
-                    }
-                    className="col-span-1 flex justify-center text-muted-foreground hover:text-rose-500"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
+            <InvoiceFeeFields form={createFees} onChange={setCreateFees} />
 
-            <div className="grid grid-cols-3 gap-2.5">
-              <Field label="Discount (Rs)">
-                <input
-                  type="number"
-                  min={0}
-                  value={createForm.discount_amount}
-                  onChange={(e) =>
-                    setCreateForm({
-                      ...createForm,
-                      discount_amount: e.target.value,
-                    })
-                  }
-                  className={inputCls}
-                />
-              </Field>
+            <div className="grid grid-cols-2 gap-2.5">
               <Field label={`Paid Now (blank=${createTotals.total})`}>
                 <input
                   type="number"
@@ -1569,10 +1665,11 @@ export function InvoicesWorkspace({
                   onChange={(e) =>
                     setCreateForm({ ...createForm, paid_amount: e.target.value })
                   }
+                  placeholder={`Full (${createTotals.total})`}
                   className={inputCls}
                 />
               </Field>
-              <Field label="Method">
+              <Field label="Payment Method">
                 <select
                   value={createForm.payment_method}
                   onChange={(e) =>
@@ -1631,122 +1728,34 @@ export function InvoicesWorkspace({
         </Modal>
       )}
 
-      {/* EDIT INVOICE MODAL (OWNER ONLY) */}
+      {/* EDIT INVOICE MODAL (OWNER ONLY — Matches Create Receipt Form) */}
       {editing && (
         <Modal
           title={`Edit Invoice — ${editing.invoice_no}`}
-          subtitle="Membership expiration date is NOT modified by editing an invoice."
+          subtitle={`Date: ${formatDateDMY(editing.billing_date)} • ${
+            editing.members?.full_name || "Member"
+          } (expiry date is unchanged)`}
           onClose={() => setEditing(null)}
         >
           <form onSubmit={handleEditSubmit} className="space-y-3">
             {formError && <ErrorBox text={formError} />}
-            <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">Line Items</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditItems((prev) => [
-                      ...prev,
-                      { item_type: "other", description: "", amount: "0" },
-                    ])
-                  }
-                  className="text-[11px] font-semibold text-emerald-500 hover:underline"
-                >
-                  + Add Line
-                </button>
-              </div>
-              {editItems.map((it, idx) => (
-                <div
-                  key={idx}
-                  className="grid grid-cols-12 gap-1.5 items-center"
-                >
-                  <select
-                    value={it.item_type}
-                    onChange={(e) => {
-                      const nextType = e.target.value as InvoiceItemType;
-                      setEditItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, item_type: nextType } : row
-                        )
-                      );
-                    }}
-                    className="col-span-4 p-1.5 text-xs border rounded-md bg-background"
-                  >
-                    {(Object.keys(ITEM_TYPE_LABELS) as InvoiceItemType[]).map(
-                      (t) => (
-                        <option key={t} value={t}>
-                          {ITEM_TYPE_LABELS[t]}
-                        </option>
-                      )
-                    )}
-                  </select>
-                  <input
-                    value={it.description}
-                    onChange={(e) =>
-                      setEditItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, description: e.target.value } : row
-                        )
-                      )
-                    }
-                    className="col-span-4 p-1.5 text-xs border rounded-md bg-background"
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    value={it.amount}
-                    onChange={(e) =>
-                      setEditItems((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, amount: e.target.value } : row
-                        )
-                      )
-                    }
-                    className="col-span-3 p-1.5 text-xs border rounded-md bg-background"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditItems((prev) =>
-                        prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev
-                      )
-                    }
-                    className="col-span-1 flex justify-center text-muted-foreground hover:text-rose-500"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <Field label="Discount (Rs)">
-                <input
-                  type="number"
-                  min={0}
-                  value={editForm.discount_amount}
-                  onChange={(e) =>
-                    setEditForm({ ...editForm, discount_amount: e.target.value })
-                  }
-                  className={inputCls}
-                />
-              </Field>
-              <Field
-                label={`Adjust Paid Amount (current: ${formatCurrency(editing.paid_amount)})`}
-              >
-                <input
-                  type="number"
-                  min={0}
-                  value={editForm.new_paid_amount}
-                  onChange={(e) =>
-                    setEditForm({ ...editForm, new_paid_amount: e.target.value })
-                  }
-                  placeholder="Leave blank to keep unchanged"
-                  className={inputCls}
-                />
-              </Field>
-            </div>
+            <InvoiceFeeFields form={editFees} onChange={setEditFees} />
+
+            <Field
+              label={`Adjust Paid Amount (current: ${formatCurrency(editing.paid_amount)})`}
+            >
+              <input
+                type="number"
+                min={0}
+                value={editForm.new_paid_amount}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, new_paid_amount: e.target.value })
+                }
+                placeholder="Leave blank to keep unchanged"
+                className={inputCls}
+              />
+            </Field>
 
             <Field label="Notes">
               <input
@@ -1764,7 +1773,7 @@ export function InvoicesWorkspace({
                 onChange={(e) =>
                   setEditForm({ ...editForm, reason: e.target.value })
                 }
-                placeholder="e.g. Fixed wrong PT amount entered by mistake"
+                placeholder="e.g. Switched PT from Morning to Evening"
                 className={inputCls}
               />
             </Field>
@@ -2110,6 +2119,177 @@ export function InvoicesWorkspace({
               />
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Shared structured fee inputs used identically by BOTH Create Invoice and Edit Invoice modals.
+ * Personal Training Shift starts blank ("Select shift...") so Morning vs Evening is never silently mixed up.
+ */
+function InvoiceFeeFields({
+  form,
+  onChange,
+}: {
+  form: FeeFormState;
+  onChange: (next: FeeFormState) => void;
+}) {
+  const ptParsed = parseOptionalAmount(form.pt_fee);
+  const needsShift = !ptParsed.invalid && ptParsed.value > 0 && !form.pt_shift;
+
+  return (
+    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-emerald-500">
+          Combined Invoice Fees (type amount or Nil)
+        </span>
+        <button
+          type="button"
+          onClick={() =>
+            onChange({
+              ...form,
+              other_items: [
+                ...form.other_items,
+                { item_type: "other", description: "", amount: "" },
+              ],
+            })
+          }
+          className="text-[11px] font-semibold text-emerald-500 hover:underline"
+        >
+          + Add Other Fee
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <Field label="Registration Fee (Rs or Nil)">
+          <input
+            type="text"
+            value={form.registration_fee}
+            onChange={(e) =>
+              onChange({ ...form, registration_fee: e.target.value })
+            }
+            placeholder="e.g. 1000 or Nil"
+            className={inputCls}
+          />
+        </Field>
+        <Field label="Gym Membership Fee (Rs or Nil)">
+          <input
+            type="text"
+            value={form.gym_fee}
+            onChange={(e) => onChange({ ...form, gym_fee: e.target.value })}
+            placeholder="e.g. 3500 or Nil"
+            className={inputCls}
+          />
+        </Field>
+        <Field label="Morning Class Fee (Rs or Nil)">
+          <input
+            type="text"
+            value={form.class_fee}
+            onChange={(e) => onChange({ ...form, class_fee: e.target.value })}
+            placeholder="e.g. 1500 or Nil"
+            className={inputCls}
+          />
+        </Field>
+        <Field label="Personal Training Fee (Rs or Nil)">
+          <input
+            type="text"
+            value={form.pt_fee}
+            onChange={(e) => onChange({ ...form, pt_fee: e.target.value })}
+            placeholder="e.g. 1000 or Nil"
+            className={inputCls}
+          />
+        </Field>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <Field label="Personal Training Shift (Morning / Evening)">
+          <select
+            value={form.pt_shift}
+            onChange={(e) =>
+              onChange({
+                ...form,
+                pt_shift: e.target.value as "" | "morning" | "evening",
+              })
+            }
+            className={`${inputCls} ${
+              needsShift ? "border-amber-500 ring-1 ring-amber-500/40" : ""
+            }`}
+          >
+            <option value="">Select shift...</option>
+            <option value="morning">Morning</option>
+            <option value="evening">Evening</option>
+          </select>
+          {needsShift && (
+            <span className="block text-[10px] text-amber-400 mt-0.5">
+              Required when Personal Training fee is entered.
+            </span>
+          )}
+        </Field>
+
+        <Field label="Discount (Rs)">
+          <input
+            type="number"
+            min={0}
+            value={form.discount_amount}
+            onChange={(e) =>
+              onChange({ ...form, discount_amount: e.target.value })
+            }
+            className={inputCls}
+          />
+        </Field>
+      </div>
+
+      {form.other_items.length > 0 && (
+        <div className="space-y-1.5 pt-2 border-t border-border/60">
+          <div className="text-[11px] font-medium text-muted-foreground">
+            Other / Extra Fee Items
+          </div>
+          {form.other_items.map((extra, idx) => (
+            <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+              <input
+                value={extra.description}
+                onChange={(e) =>
+                  onChange({
+                    ...form,
+                    other_items: form.other_items.map((row, i) =>
+                      i === idx ? { ...row, description: e.target.value } : row
+                    ),
+                  })
+                }
+                placeholder="Fee description (e.g. Locker Fee)"
+                className="col-span-7 p-1.5 text-xs border rounded-md bg-background"
+              />
+              <input
+                type="text"
+                value={extra.amount}
+                onChange={(e) =>
+                  onChange({
+                    ...form,
+                    other_items: form.other_items.map((row, i) =>
+                      i === idx ? { ...row, amount: e.target.value } : row
+                    ),
+                  })
+                }
+                placeholder="Rs"
+                className="col-span-4 p-1.5 text-xs border rounded-md bg-background"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  onChange({
+                    ...form,
+                    other_items: form.other_items.filter((_, i) => i !== idx),
+                  })
+                }
+                className="col-span-1 flex justify-center text-muted-foreground hover:text-rose-500"
+                aria-label="Remove line"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>
