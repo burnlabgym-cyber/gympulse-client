@@ -626,7 +626,7 @@ export function getMemberLifecycle(
  * 4. Expiring Soon (0-2d left)
  * 5. Active with unpaid dues
  * 6. Active & paid with more time remaining (soonest first)
- * 7. Inactive (most recently expired first)
+ * 7. Inactive (oldest / longest-expired first, newest at the bottom)
  */
 export function sortMembersByPriority<
   T extends Pick<
@@ -660,7 +660,12 @@ export function sortMembersByPriority<
       return dueB - dueA;
     }
 
-    return lb.daysLeft - la.daysLeft;
+    const aHasExpiry = Boolean(toDateStr(a.expiry_date, ""));
+    const bHasExpiry = Boolean(toDateStr(b.expiry_date, ""));
+    if (aHasExpiry !== bHasExpiry) return aHasExpiry ? -1 : 1;
+    if (la.daysLeft !== lb.daysLeft) return la.daysLeft - lb.daysLeft;
+    if ((dueA > 0) !== (dueB > 0)) return dueA > 0 ? -1 : 1;
+    return dueB - dueA;
   });
 }
 
