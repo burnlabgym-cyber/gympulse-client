@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   Edit3,
+  Eye,
   History,
   Plus,
   RefreshCw,
@@ -26,6 +27,7 @@ import {
   formatCNIC,
   formatCurrency,
   formatDateDMY,
+  formatDateTimePKT,
   formatPlanOption,
   formatTimePKT,
   getMemberLifecycle,
@@ -93,6 +95,7 @@ export function MembersWorkspace({
   const [toast, setToast] = useState<ToastState | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
+  const [viewingMember, setViewingMember] = useState<MemberRecord | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [editing, setEditing] = useState<MemberRecord | null>(null);
   const [renewing, setRenewing] = useState<MemberRecord | null>(null);
@@ -123,7 +126,7 @@ export function MembersWorkspace({
     gym_fee: plans[0]?.price ? String(plans[0].price) : "",
     class_fee: "",
     pt_fee: "",
-    pt_shift: "morning",
+    pt_shift: "",
     discount_amount: "0",
     paid_amount: "",
     payment_method: "cash",
@@ -159,7 +162,7 @@ export function MembersWorkspace({
     gym_fee: "",
     class_fee: "",
     pt_fee: "",
-    pt_shift: "morning",
+    pt_shift: "",
     other_desc: "",
     other_fee: "",
     discount_amount: "0",
@@ -182,6 +185,16 @@ export function MembersWorkspace({
     );
     return () => clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setViewingMember(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const gymName = String(gym.name || "Burn Lab Gym");
   const paymentAccounts = String(gym.payment_accounts || "");
@@ -300,6 +313,19 @@ export function MembersWorkspace({
     discount: renewForm.discount_amount,
   });
 
+  const addPtNeedsShift =
+    addForm.account_status === "active" &&
+    !parseOptionalAmount(addForm.pt_fee).invalid &&
+    parseOptionalAmount(addForm.pt_fee).value > 0 &&
+    addForm.pt_shift !== "morning" &&
+    addForm.pt_shift !== "evening";
+
+  const renewPtNeedsShift =
+    !parseOptionalAmount(renewForm.pt_fee).invalid &&
+    parseOptionalAmount(renewForm.pt_fee).value > 0 &&
+    renewForm.pt_shift !== "morning" &&
+    renewForm.pt_shift !== "evening";
+
   const openAddModal = () => {
     setFormError("");
     const firstPlan = plans[0];
@@ -321,7 +347,7 @@ export function MembersWorkspace({
       gym_fee: firstPlan?.price ? String(firstPlan.price) : "",
       class_fee: "",
       pt_fee: "",
-      pt_shift: "morning",
+      pt_shift: "",
       discount_amount: "0",
       paid_amount: "",
       payment_method: "cash",
@@ -366,7 +392,7 @@ export function MembersWorkspace({
       gym_fee: plan?.price ? String(plan.price) : "",
       class_fee: "",
       pt_fee: "",
-      pt_shift: m.trainer_shift === "evening" ? "evening" : "morning",
+      pt_shift: "",
       other_desc: "",
       other_fee: "",
       discount_amount: "0",
@@ -381,8 +407,12 @@ export function MembersWorkspace({
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setFormError("");
+    if (addPtNeedsShift) {
+      setFormError("Please choose Morning or Evening shift for Personal Training.");
+      return;
+    }
+    setSaving(true);
     try {
       const res = await fetch("/api/gym", {
         method: "POST",
@@ -472,8 +502,12 @@ export function MembersWorkspace({
   const handleRenewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!renewing) return;
-    setSaving(true);
     setFormError("");
+    if (renewPtNeedsShift) {
+      setFormError("Please choose Morning or Evening shift for Personal Training.");
+      return;
+    }
+    setSaving(true);
     try {
       const res = await fetch("/api/gym", {
         method: "POST",
@@ -787,7 +821,14 @@ export function MembersWorkspace({
                       </td>
                       <td className="p-3">
                         <div className="font-semibold flex items-center gap-1.5 flex-wrap">
-                          <span>{m.full_name}</span>
+                          <button
+                            type="button"
+                            onClick={() => setViewingMember(m)}
+                            className="text-left hover:underline text-foreground"
+                            title="Click to view member details"
+                          >
+                            {m.full_name}
+                          </button>
                           {m.trainer_shift === "morning" && m.class_enrolled && (
                             <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/15 text-amber-400">
                               Morning Class
@@ -990,6 +1031,15 @@ export function MembersWorkspace({
 
                           <button
                             type="button"
+                            onClick={() => setViewingMember(m)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border hover:bg-muted"
+                          >
+                            <Eye className="h-3 w-3" />
+                            View
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => openEditModal(m)}
                             className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border hover:bg-muted"
                           >
@@ -1036,6 +1086,139 @@ export function MembersWorkspace({
           </table>
         </div>
       </div>
+
+      {/* READ-ONLY MEMBER DETAILS POPUP */}
+      {viewingMember && (() => {
+        const life = getMemberLifecycle(viewingMember, todayStr);
+        const plan = getPlanObject(viewingMember.plans);
+        const joinStr = toDateStr(viewingMember.join_date, "");
+        const expStr = toDateStr(viewingMember.expiry_date, "");
+        const trainingLabel =
+          viewingMember.trainer_shift === "morning" && viewingMember.class_enrolled
+            ? "Morning Class"
+            : viewingMember.trainer_shift === "morning"
+            ? "Morning PT"
+            : viewingMember.trainer_shift === "evening"
+            ? "Evening PT"
+            : "None";
+
+        return (
+          <Modal
+            title={`Member Details — ${viewingMember.full_name || "Member"}`}
+            subtitle="Read-only profile view. Use Edit to make changes."
+            onClose={() => setViewingMember(null)}
+          >
+            <div className="space-y-4 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                {viewingMember.reg_no && (
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                    #{viewingMember.reg_no}
+                  </span>
+                )}
+                <span
+                  className={`px-2 py-0.5 rounded-full font-semibold ${life.badgeClass}`}
+                >
+                  {life.badgeLabel}
+                </span>
+                {expStr && (
+                  <span className="text-muted-foreground">
+                    {life.daysLeft < 0
+                      ? `${life.daysOverdue}d overdue`
+                      : life.daysLeft === 0
+                      ? "Expires today"
+                      : `${life.daysLeft}d left`}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border bg-background/60 p-3.5">
+                <DetailItem label="Full Name" value={viewingMember.full_name || "—"} />
+                <DetailItem
+                  label="Father / Husband Name"
+                  value={viewingMember.father_husband_name || "—"}
+                />
+                <DetailItem label="Phone / WhatsApp" value={viewingMember.phone || "—"} />
+                <DetailItem label="CNIC" value={viewingMember.cnic || "—"} mono />
+                <DetailItem label="Gender" value={viewingMember.gender || "—"} />
+                <DetailItem
+                  label="Emergency Contact"
+                  value={viewingMember.emergency_contact || "—"}
+                />
+                <div className="sm:col-span-2">
+                  <DetailItem label="Address" value={viewingMember.address || "—"} />
+                </div>
+                <DetailItem
+                  label="Joining Date"
+                  value={joinStr ? formatDateDMY(joinStr) : "—"}
+                  mono
+                />
+                <DetailItem
+                  label="Expiry Date"
+                  value={expStr ? formatDateDMY(expStr) : "—"}
+                  mono
+                />
+                <DetailItem
+                  label="Membership Plan"
+                  value={
+                    plan
+                      ? `${plan.name || "Plan"}${
+                          plan.plan_type && plan.plan_type !== plan.name
+                            ? ` (${plan.plan_type})`
+                            : ""
+                        }`
+                      : "Custom Plan"
+                  }
+                />
+                <DetailItem label="Training / Shift" value={trainingLabel} />
+                <DetailItem
+                  label="Registration Fee"
+                  value={
+                    Number(viewingMember.registration_fee || 0) > 0
+                      ? formatCurrency(viewingMember.registration_fee)
+                      : "Nil"
+                  }
+                />
+                <DetailItem
+                  label="Pending Due"
+                  value={
+                    Number(viewingMember.due_amount || 0) > 0
+                      ? formatCurrency(viewingMember.due_amount)
+                      : "Paid (Rs. 0)"
+                  }
+                />
+              </div>
+
+              {(viewingMember.left_at || viewingMember.returned_at) && (
+                <div className="space-y-0.5 text-[11px] text-muted-foreground">
+                  {viewingMember.left_at && (
+                    <div>Marked inactive: {formatDateTimePKT(viewingMember.left_at)}</div>
+                  )}
+                  {viewingMember.returned_at && (
+                    <div>Last returned: {formatDateTimePKT(viewingMember.returned_at)}</div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-between items-center gap-2 pt-2 border-t">
+                <Link
+                  href={`/protected/members/${viewingMember.id}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/35 text-blue-400 font-semibold hover:bg-blue-500/10"
+                >
+                  <History className="h-3.5 w-3.5" />
+                  Open Full History
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setViewingMember(null)}
+                  className="px-4 py-1.5 border rounded-lg hover:bg-muted font-medium"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
 
       {/* ADD MEMBER MODAL */}
       {showAdd && (
@@ -1255,11 +1438,21 @@ export function MembersWorkspace({
                     <select
                       value={addForm.pt_shift}
                       onChange={(e) => setAddForm({ ...addForm, pt_shift: e.target.value })}
-                      className={inputCls}
+                      className={`${inputCls} ${
+                        addPtNeedsShift
+                          ? "border-amber-500 ring-1 ring-amber-500/40"
+                          : ""
+                      }`}
                     >
+                      <option value="">Select shift...</option>
                       <option value="morning">Morning</option>
                       <option value="evening">Evening</option>
                     </select>
+                    {addPtNeedsShift && (
+                      <span className="block text-[10px] text-amber-400 mt-0.5">
+                        Required for PT fee
+                      </span>
+                    )}
                   </Field>
                   <Field label="Discount (Rs)">
                     <input
@@ -1670,15 +1863,35 @@ export function MembersWorkspace({
                 </Field>
               </div>
               <div className="grid grid-cols-3 gap-2.5">
-                <Field label="PT Shift">
+                <Field
+                  label={`PT Shift${
+                    renewing.trainer_shift
+                      ? ` (Prev: ${
+                          renewing.trainer_shift === "evening"
+                            ? "Evening"
+                            : "Morning"
+                        })`
+                      : ""
+                  }`}
+                >
                   <select
                     value={renewForm.pt_shift}
                     onChange={(e) => setRenewForm({ ...renewForm, pt_shift: e.target.value })}
-                    className={inputCls}
+                    className={`${inputCls} ${
+                      renewPtNeedsShift
+                        ? "border-amber-500 ring-1 ring-amber-500/40"
+                        : ""
+                    }`}
                   >
+                    <option value="">Select shift...</option>
                     <option value="morning">Morning</option>
                     <option value="evening">Evening</option>
                   </select>
+                  {renewPtNeedsShift && (
+                    <span className="block text-[10px] text-amber-400 mt-0.5">
+                      Required for PT fee
+                    </span>
+                  )}
                 </Field>
                 <Field label="Discount (Rs)">
                   <input
@@ -1892,6 +2105,27 @@ export function MembersWorkspace({
 
 const inputCls =
   "w-full p-2 text-xs border rounded-lg bg-background focus:outline-none focus:ring-2 focus:ring-emerald-500/40";
+
+function DetailItem({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}) {
+  return (
+    <div className="space-y-0.5">
+      <div className="text-[10px] uppercase font-semibold tracking-wide text-muted-foreground">
+        {label}
+      </div>
+      <div className={`text-xs font-medium text-foreground ${mono ? "font-mono" : ""}`}>
+        {value}
+      </div>
+    </div>
+  );
+}
 
 function Field({
   label,
