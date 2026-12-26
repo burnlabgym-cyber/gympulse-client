@@ -51,7 +51,7 @@ function buildCombinedItems({
   gymLabel: string;
   classFee: number;
   ptFee: number;
-  ptShift: "morning" | "evening";
+  ptShift: "morning" | "evening" | "";
   otherFee: number;
   otherDesc: string;
 }): InvoiceItemRecord[] {
@@ -77,7 +77,7 @@ function buildCombinedItems({
       amount: classFee,
     });
   }
-  if (ptFee > 0) {
+  if (ptFee > 0 && (ptShift === "morning" || ptShift === "evening")) {
     items.push({
       item_type: ptShift === "evening" ? "pt_evening" : "pt_morning",
       description:
@@ -250,9 +250,29 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const rawPtShift = str(body.pt_shift).trim().toLowerCase();
+      if (
+        accountStatus === "active" &&
+        ptParsed.value > 0 &&
+        rawPtShift !== "morning" &&
+        rawPtShift !== "evening"
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "Please choose Morning or Evening shift for Personal Training.",
+          },
+          { status: 400 }
+        );
+      }
+      const ptShift: "morning" | "evening" | "" =
+        rawPtShift === "evening"
+          ? "evening"
+          : rawPtShift === "morning"
+          ? "morning"
+          : "";
+
       const discountAmount = Math.max(0, Number(body.discount_amount || 0));
-      const ptShift: "morning" | "evening" =
-        str(body.pt_shift) === "evening" ? "evening" : "morning";
 
       let regNo: number;
       const rawRegNo = str(body.reg_no).trim();
@@ -296,7 +316,9 @@ export async function POST(req: NextRequest) {
           planName = pRow.name || null;
           planType = pRow.plan_type || null;
           planLabel = `Gym Membership Fee (${pRow.name}${
-            pRow.plan_type ? ` • ${pRow.plan_type}` : ""
+            pRow.plan_type && pRow.plan_type !== pRow.name
+              ? ` • ${pRow.plan_type}`
+              : ""
           })`;
         }
       }
@@ -355,7 +377,7 @@ export async function POST(req: NextRequest) {
         : addDays(joinDateStr, planDays);
 
       const finalShift =
-        ptParsed.value > 0
+        ptParsed.value > 0 && ptShift
           ? ptShift
           : classParsed.value > 0
           ? "morning"
@@ -847,6 +869,27 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const rawPtShift = str(body.pt_shift).trim().toLowerCase();
+      if (
+        ptParsed.value > 0 &&
+        rawPtShift !== "morning" &&
+        rawPtShift !== "evening"
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "Please choose Morning or Evening shift for Personal Training.",
+          },
+          { status: 400 }
+        );
+      }
+      const ptShift: "morning" | "evening" | "" =
+        rawPtShift === "evening"
+          ? "evening"
+          : rawPtShift === "morning"
+          ? "morning"
+          : "";
+
       const planId = str(body.plan_id).trim() || existing.plan_id || null;
       const existingPlan = getPlanObject(existing.plans as MemberRecord["plans"]);
       let planDays = Number(existingPlan?.duration_days || 30);
@@ -882,10 +925,10 @@ export async function POST(req: NextRequest) {
         ? str(body.expiry_date)
         : addDays(baseStart, days);
 
-      const ptShift: "morning" | "evening" =
-        str(body.pt_shift) === "evening" ? "evening" : "morning";
       const gymLabel = planName
-        ? `Gym Membership Fee (${planName}${planType ? ` • ${planType}` : ""})`
+        ? `Gym Membership Fee (${planName}${
+            planType && planType !== planName ? ` • ${planType}` : ""
+          })`
         : "Gym Membership Fee";
 
       const items = buildCombinedItems({
@@ -918,7 +961,7 @@ export async function POST(req: NextRequest) {
       }
 
       const finalShift =
-        ptParsed.value > 0
+        ptParsed.value > 0 && ptShift
           ? ptShift
           : classParsed.value > 0
           ? "morning"
