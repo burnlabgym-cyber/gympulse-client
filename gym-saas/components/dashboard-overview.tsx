@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -12,7 +12,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ClockAlert,
+  Eye,
   FileText,
+  History,
   Plus,
   Receipt,
   Settings,
@@ -23,12 +25,21 @@ import {
   Wallet,
   X,
 } from "lucide-react";
+import { WhatsAppAction } from "@/components/whatsapp-action";
 import {
+  buildFeeReminderMessage,
+  buildNotificationDedupeKey,
   formatCurrency,
   formatDateDMY,
+  formatDateTimePKT,
+  getMemberLifecycle,
+  getPlanObject,
   pad2,
   PLAN_TYPES,
+  toDateStr,
   type GymRecord,
+  type MemberRecord,
+  type NotificationRecord,
   type PlanRecord,
 } from "@/lib/gym-helpers";
 
@@ -85,6 +96,8 @@ interface DashboardOverviewProps {
   todayStr: string;
   metrics: DashboardMetrics;
   initialPlans: PlanRecord[];
+  followUpMembers: MemberRecord[];
+  initialNotifications: NotificationRecord[];
 }
 
 export function DashboardOverview({
@@ -93,11 +106,19 @@ export function DashboardOverview({
   todayStr,
   metrics,
   initialPlans,
+  followUpMembers,
+  initialNotifications,
 }: DashboardOverviewProps) {
   const router = useRouter();
   const [isPendingMonth, startTransition] = useTransition();
   const [gymInfo, setGymInfo] = useState<GymRecord>(gym);
   const [plans, setPlans] = useState<PlanRecord[]>(initialPlans);
+  const [notifications, setNotifications] =
+    useState<NotificationRecord[]>(initialNotifications);
+  const [followUpTab, setFollowUpTab] = useState<
+    "all" | "overdue" | "due7" | "dues"
+  >("all");
+  const [viewingMember, setViewingMember] = useState<MemberRecord | null>(null);
 
   const [editingGym, setEditingGym] = useState(false);
   const [gymForm, setGymForm] = useState({
@@ -133,6 +154,59 @@ export function DashboardOverview({
     );
     return () => clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (!viewingMember) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setViewingMember(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [viewingMember]);
+
+  const gymName = String(gymInfo.name || "Burn Lab Gym");
+  const paymentAccounts = String(gymInfo.payment_accounts || "");
+
+  const notifByKey = useMemo(() => {
+    const map = new Map<string, NotificationRecord>();
+    for (const n of notifications) {
+      map.set(n.dedupe_key, n);
+    }
+    return map;
+  }, [notifications]);
+
+  const handleNotificationLogged = (notif: NotificationRecord) => {
+    setNotifications((prev) => {
+      const rest = prev.filter((x) => x.id !== notif.id);
+      return [notif, ...rest];
+    });
+  };
+
+  const followUpCounts = useMemo(() => {
+    let overdue = 0;
+    let due7 = 0;
+    let dues = 0;
+    for (const m of followUpMembers) {
+      const life = getMemberLifecycle(m, todayStr);
+      const hasExpiry = Boolean(toDateStr(m.expiry_date, ""));
+      if (life.isExpired) overdue += 1;
+      if (!life.isExpired && hasExpiry && life.daysLeft <= 7) due7 += 1;
+      if (Number(m.due_amount || 0) > 0) dues += 1;
+    }
+    return { all: followUpMembers.length, overdue, due7, dues };
+  }, [followUpMembers, todayStr]);
+
+  const visibleFollowUps = useMemo(() => {
+    return followUpMembers.filter((m) => {
+      const life = getMemberLifecycle(m, todayStr);
+      const hasExpiry = Boolean(toDateStr(m.expiry_date, ""));
+      if (followUpTab === "overdue") return life.isExpired;
+      if (followUpTab === "due7")
+        return !life.isExpired && hasExpiry && life.daysLeft <= 7;
+      if (followUpTab === "dues") return Number(m.due_amount || 0) > 0;
+      return true;
+    });
+  }, [followUpMembers, followUpTab, todayStr]);
 
   const currentMonthKey = todayStr.slice(0, 7);
   const currentYear = Number(currentMonthKey.slice(0, 4));
@@ -358,7 +432,7 @@ export function DashboardOverview({
             {isOwner ? "Owner Dashboard" : "Manager Dashboard"} • {formatDateDMY(todayStr)}
           </div>
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-            {gymInfo.name || "Burn Lab Gym"}
+            {gymName}
           </h1>
           <p className="text-xs sm:text-sm text-muted-foreground">
             {gymInfo.address || "Gym Operations"}
@@ -857,6 +931,370 @@ export function DashboardOverview({
         </div>
       </div>
 
+      {/* Follow-Ups & Upcoming Renewals (Due / Grace / Pending / Next 7 Days) */}
+      <div className="rounded-xl border bg-card/70 overflow-hidden">
+        <div className="p-4 border-b flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-bold text-base flex items-center gap-2">
+              <ClockAlert className="h-4 w-4 text-amber-400" />
+              Follow-Ups & Upcoming Renewals ({followUpCounts.all})
+            </h2>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Grace period, pending owner decisions, unpaid dues, and members due within 7 days.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {[
+              { id: "all" as const, label: `All (${followUpCounts.all})` },
+              {
+                id: "overdue" as const,
+                label: `Pending & Grace (${followUpCounts.overdue})`,
+              },
+              {
+                id: "due7" as const,
+                label: `Next 7 Days (${followUpCounts.due7})`,
+              },
+              {
+                id: "dues" as const,
+                label: `Has Dues (${followUpCounts.dues})`,
+              },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFollowUpTab(tab.id)}
+                className={`px-2.5 py-1.5 rounded-lg border font-medium transition-colors ${
+                  followUpTab === tab.id
+                    ? "bg-emerald-500 text-zinc-950 border-emerald-500 font-semibold"
+                    : "bg-background hover:bg-muted text-muted-foreground"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm text-left">
+            <thead className="border-b bg-muted/30 text-xs uppercase text-muted-foreground">
+              <tr>
+                <th className="p-3">Reg #</th>
+                <th className="p-3">Member</th>
+                <th className="p-3">Expiry / Days</th>
+                <th className="p-3">Status</th>
+                <th className="p-3">Dues</th>
+                <th className="p-3">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleFollowUps.length > 0 ? (
+                visibleFollowUps.map((m) => {
+                  const life = getMemberLifecycle(m, todayStr);
+                  const expStr = toDateStr(m.expiry_date, "");
+                  const dueAmt = Number(m.due_amount || 0);
+                  const isDueSoon7 =
+                    !life.isExpired && expStr && life.daysLeft >= 3 && life.daysLeft <= 7;
+                  const reminderType: NotificationRecord["notification_type"] =
+                    life.state === "grace_period" ||
+                    life.state === "pending_decision"
+                      ? "grace_overdue"
+                      : "expiry_2d";
+                  const reminderKey = buildNotificationDedupeKey(
+                    m.id,
+                    reminderType,
+                    `${expStr}:${todayStr}`
+                  );
+                  const reminderMode =
+                    life.state === "grace_period"
+                      ? "grace_overdue"
+                      : life.isExpired
+                      ? "expired"
+                      : life.state === "expiring_soon" || isDueSoon7
+                      ? "expiring"
+                      : "active";
+
+                  return (
+                    <tr
+                      key={m.id}
+                      className={`border-b transition-colors align-top ${
+                        life.state === "expiring_soon" ||
+                        life.state === "pending_decision"
+                          ? "bg-red-500/10 hover:bg-red-500/15 border-l-4 border-l-red-500"
+                          : life.state === "grace_period"
+                          ? "bg-amber-500/5 hover:bg-amber-500/10 border-l-4 border-l-amber-500"
+                          : "hover:bg-muted/20"
+                      }`}
+                    >
+                      <td className="p-3 font-mono text-xs font-bold text-emerald-500">
+                        {m.reg_no ? `#${m.reg_no}` : "—"}
+                      </td>
+                      <td className="p-3">
+                        <button
+                          type="button"
+                          onClick={() => setViewingMember(m)}
+                          className="font-semibold text-left hover:underline text-foreground"
+                        >
+                          {m.full_name}
+                        </button>
+                        <div className="text-xs text-muted-foreground">
+                          {m.phone || "No phone"}
+                        </div>
+                      </td>
+                      <td className="p-3 text-xs">
+                        <div className="font-mono font-medium">
+                          {expStr ? formatDateDMY(expStr) : "—"}
+                        </div>
+                        <div
+                          className={`mt-0.5 ${
+                            life.isExpired || life.state === "expiring_soon"
+                              ? "text-red-600 dark:text-red-400 font-bold"
+                              : isDueSoon7
+                              ? "text-amber-400 font-semibold"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          {expStr
+                            ? life.daysLeft < 0
+                              ? `${life.daysOverdue}d overdue`
+                              : life.daysLeft === 0
+                              ? "Expires today"
+                              : `${life.daysLeft}d left`
+                            : "No expiry"}
+                        </div>
+                      </td>
+                      <td className="p-3">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            isDueSoon7
+                              ? "bg-amber-500/15 text-amber-400 border border-amber-500/35"
+                              : life.badgeClass
+                          }`}
+                        >
+                          {isDueSoon7 ? `Due in ${life.daysLeft}d` : life.badgeLabel}
+                        </span>
+                        {notifByKey.has(reminderKey) && (
+                          <div className="text-[10px] text-emerald-500 mt-1">
+                            Reminder{" "}
+                            {notifByKey.get(reminderKey)?.status === "sent"
+                              ? "sent"
+                              : "opened"}
+                          </div>
+                        )}
+                      </td>
+                      <td className="p-3 text-xs">
+                        {dueAmt > 0 ? (
+                          <span className="font-semibold text-amber-400">
+                            {formatCurrency(dueAmt)}
+                          </span>
+                        ) : (
+                          <span className="text-green-700 dark:text-green-400 font-medium">
+                            Paid
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <WhatsAppAction
+                            memberId={m.id}
+                            phone={m.phone}
+                            notificationType={reminderType}
+                            dedupeKey={reminderKey}
+                            message={buildFeeReminderMessage({
+                              gymName,
+                              memberName: m.full_name || "Member",
+                              expiryDate: expStr,
+                              dueAmount: dueAmt,
+                              mode: reminderMode,
+                              daysLeft: life.daysLeft,
+                              daysOverdue: life.daysOverdue,
+                              paymentAccounts,
+                            })}
+                            label={
+                              life.state === "expiring_soon"
+                                ? `Remind (${
+                                    life.daysLeft === 0 ? "Today" : `${life.daysLeft}d`
+                                  })`
+                                : isDueSoon7
+                                ? `Remind (${life.daysLeft}d)`
+                                : "Remind"
+                            }
+                            existingNotification={notifByKey.get(reminderKey)}
+                            onLogged={handleNotificationLogged}
+                            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border ${
+                              life.state === "expiring_soon" ||
+                              life.state === "pending_decision"
+                                ? "border-red-500/50 bg-red-500/20 text-red-700 dark:text-red-400 hover:bg-red-500/30"
+                                : "border-amber-500/40 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25"
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setViewingMember(m)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border hover:bg-muted"
+                          >
+                            <Eye className="h-3 w-3" />
+                            View
+                          </button>
+                          <Link
+                            href={`/protected/members/${m.id}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-500/30 text-blue-400 hover:bg-blue-500/10"
+                          >
+                            <History className="h-3 w-3" />
+                            History
+                          </Link>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              ) : (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="p-8 text-center text-xs text-muted-foreground"
+                  >
+                    No members need follow-up in this filter right now.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* READ-ONLY MEMBER DETAILS POPUP */}
+      {viewingMember && (() => {
+        const life = getMemberLifecycle(viewingMember, todayStr);
+        const plan = getPlanObject(viewingMember.plans);
+        const joinStr = toDateStr(viewingMember.join_date, "");
+        const expStr = toDateStr(viewingMember.expiry_date, "");
+        const trainingLabel =
+          viewingMember.trainer_shift === "morning" && viewingMember.class_enrolled
+            ? "Morning Class"
+            : viewingMember.trainer_shift === "morning"
+            ? "Morning PT"
+            : viewingMember.trainer_shift === "evening"
+            ? "Evening PT"
+            : "None";
+
+        return (
+          <Modal
+            title={`Member Details — ${viewingMember.full_name || "Member"}`}
+            onClose={() => setViewingMember(null)}
+          >
+            <div className="space-y-4 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                {viewingMember.reg_no && (
+                  <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                    #{viewingMember.reg_no}
+                  </span>
+                )}
+                <span
+                  className={`px-2 py-0.5 rounded-full font-semibold ${life.badgeClass}`}
+                >
+                  {life.badgeLabel}
+                </span>
+                {expStr && (
+                  <span className="text-muted-foreground">
+                    {life.daysLeft < 0
+                      ? `${life.daysOverdue}d overdue`
+                      : life.daysLeft === 0
+                      ? "Expires today"
+                      : `${life.daysLeft}d left`}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border bg-background/60 p-3.5">
+                <DetailItem label="Full Name" value={viewingMember.full_name || "—"} />
+                <DetailItem
+                  label="Father / Husband Name"
+                  value={viewingMember.father_husband_name || "—"}
+                />
+                <DetailItem label="Phone / WhatsApp" value={viewingMember.phone || "—"} />
+                <DetailItem label="CNIC" value={viewingMember.cnic || "—"} mono />
+                <DetailItem label="Gender" value={viewingMember.gender || "—"} />
+                <DetailItem
+                  label="Emergency Contact"
+                  value={viewingMember.emergency_contact || "—"}
+                />
+                <div className="sm:col-span-2">
+                  <DetailItem label="Address" value={viewingMember.address || "—"} />
+                </div>
+                <DetailItem
+                  label="Joining Date"
+                  value={joinStr ? formatDateDMY(joinStr) : "—"}
+                  mono
+                />
+                <DetailItem
+                  label="Expiry Date"
+                  value={expStr ? formatDateDMY(expStr) : "—"}
+                  mono
+                />
+                <DetailItem
+                  label="Membership Plan"
+                  value={
+                    plan
+                      ? `${plan.name || "Plan"}${
+                          plan.plan_type && plan.plan_type !== plan.name
+                            ? ` (${plan.plan_type})`
+                            : ""
+                        }`
+                      : "Custom Plan"
+                  }
+                />
+                <DetailItem label="Training / Shift" value={trainingLabel} />
+                <DetailItem
+                  label="Registration Fee"
+                  value={
+                    Number(viewingMember.registration_fee || 0) > 0
+                      ? formatCurrency(viewingMember.registration_fee)
+                      : "Nil"
+                  }
+                />
+                <DetailItem
+                  label="Pending Due"
+                  value={
+                    Number(viewingMember.due_amount || 0) > 0
+                      ? formatCurrency(viewingMember.due_amount)
+                      : "Paid (Rs. 0)"
+                  }
+                />
+              </div>
+
+              {(viewingMember.left_at || viewingMember.returned_at) && (
+                <div className="space-y-0.5 text-[11px] text-muted-foreground">
+                  {viewingMember.left_at && (
+                    <div>Marked inactive: {formatDateTimePKT(viewingMember.left_at)}</div>
+                  )}
+                  {viewingMember.returned_at && (
+                    <div>Last returned: {formatDateTimePKT(viewingMember.returned_at)}</div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-between items-center gap-2 pt-2 border-t">
+                <Link
+                  href={`/protected/members/${viewingMember.id}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/35 text-blue-400 font-semibold hover:bg-blue-500/10"
+                >
+                  <History className="h-3.5 w-3.5" />
+                  Open Full History
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setViewingMember(null)}
+                  className="px-4 py-1.5 border rounded-lg hover:bg-muted font-medium"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
+
       {/* EDIT GYM SETTINGS MODAL */}
       {editingGym && (
         <Modal
@@ -1051,6 +1489,27 @@ export function DashboardOverview({
 
 const inputCls =
   "w-full p-2 text-xs border rounded-lg bg-background focus:outline-none focus:ring-2 focus:ring-emerald-500/40";
+
+function DetailItem({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}) {
+  return (
+    <div className="space-y-0.5">
+      <div className="text-[10px] uppercase font-semibold tracking-wide text-muted-foreground">
+        {label}
+      </div>
+      <div className={`text-xs font-medium text-foreground ${mono ? "font-mono" : ""}`}>
+        {value}
+      </div>
+    </div>
+  );
+}
 
 function Field({
   label,
