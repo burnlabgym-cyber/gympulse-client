@@ -617,6 +617,30 @@ export async function POST(req: NextRequest) {
         updatePayload.trainer_shift = nextShift;
         updatePayload.class_enrolled = nextClass;
 
+        const nextJoinDate = str(body.join_date).trim().slice(0, 10);
+        const oldJoinDate = toDateStr(existing.join_date, "");
+        if (/^\d{4}-\d{2}-\d{2}$/.test(nextJoinDate) && nextJoinDate !== oldJoinDate) {
+          updatePayload.join_date = nextJoinDate;
+          changesForAudit.join_date = { from: oldJoinDate, to: nextJoinDate };
+          const curCycleStart = toDateStr(existing.current_cycle_start, "");
+          if (!curCycleStart || curCycleStart === oldJoinDate) {
+            updatePayload.current_cycle_start = nextJoinDate;
+          }
+          historyRows.push({
+            gym_id: gym.id,
+            member_id: memberId,
+            event_type: "join_date_changed",
+            title: "Joining Date Edited",
+            description: `Changed from ${
+              oldJoinDate ? formatDateDMY(oldJoinDate) : "none"
+            } to ${formatDateDMY(nextJoinDate)} (historical revenue unchanged)`,
+            metadata: { previous_join_date: oldJoinDate, new_join_date: nextJoinDate },
+            actor_id: user.id,
+            actor_email: user.email,
+            occurred_at: new Date().toISOString(),
+          });
+        }
+
         const nextExpiry = str(body.expiry_date).trim().slice(0, 10);
         const oldExpiry = toDateStr(existing.expiry_date, "");
         if (/^\d{4}-\d{2}-\d{2}$/.test(nextExpiry) && nextExpiry !== oldExpiry) {
@@ -742,6 +766,24 @@ export async function POST(req: NextRequest) {
           .eq("gym_id", gym.id)
           .eq("member_id", memberId)
           .eq("is_current", true);
+
+        if (changesForAudit.join_date) {
+          const prevJoinDate = toDateStr(existing.join_date, "");
+          const startDateQuery = supabase
+            .from("memberships")
+            .update({
+              start_date: str(updatePayload.join_date),
+              updated_at: new Date().toISOString(),
+            })
+            .eq("gym_id", gym.id)
+            .eq("member_id", memberId)
+            .eq("is_current", true);
+          if (prevJoinDate) {
+            await startDateQuery.eq("start_date", prevJoinDate);
+          } else {
+            await startDateQuery;
+          }
+        }
       }
 
       if (historyRows.length > 0) {
@@ -757,6 +799,7 @@ export async function POST(req: NextRequest) {
             reg_no: existing.reg_no,
             registration_fee: existing.registration_fee,
             plan_id: existing.plan_id,
+            join_date: existing.join_date,
             expiry_date: existing.expiry_date,
             status: existing.status,
             due_amount: existing.due_amount,
