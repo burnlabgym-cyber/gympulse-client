@@ -147,6 +147,7 @@ export function MembersWorkspace({
     plan_id: "",
     trainer_shift: "",
     class_enrolled: false,
+    join_date: "",
     expiry_date: "",
     status: "active",
     due_amount: "0",
@@ -372,6 +373,7 @@ export function MembersWorkspace({
       plan_id: m.plan_id || "",
       trainer_shift: m.trainer_shift || "",
       class_enrolled: Boolean(m.class_enrolled),
+      join_date: toDateStr(m.join_date, ""),
       expiry_date: toDateStr(m.expiry_date, ""),
       status: m.status === "inactive" ? "inactive" : "active",
       due_amount: String(Number(m.due_amount || 0)),
@@ -1636,7 +1638,7 @@ export function MembersWorkspace({
             {isOwner && (
               <div className="rounded-lg border border-blue-500/25 bg-blue-500/5 p-3 space-y-2.5">
                 <div className="text-[11px] font-semibold text-blue-400">
-                  Owner Controls — editing Registration Fee or Expiry Date does NOT alter past revenue.
+                  Owner Controls — editing Joining Date, Registration Fee, or Expiry Date does not alter past revenue.
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                   <Field label="Reg #">
@@ -1668,6 +1670,16 @@ export function MembersWorkspace({
                       <option value="inactive">Inactive</option>
                     </select>
                   </Field>
+                  <Field label="Joining Date">
+                    <input
+                      type="date"
+                      value={editForm.join_date}
+                      onChange={(e) =>
+                        setEditForm({ ...editForm, join_date: e.target.value })
+                      }
+                      className={inputCls}
+                    />
+                  </Field>
                   <Field label="Expiry Date">
                     <input
                       type="date"
@@ -1687,6 +1699,22 @@ export function MembersWorkspace({
                       className={inputCls}
                     />
                   </Field>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <Field label="Membership Plan">
+                    <select
+                      value={editForm.plan_id}
+                      onChange={(e) => setEditForm({ ...editForm, plan_id: e.target.value })}
+                      className={inputCls}
+                    >
+                      <option value="">Custom Plan</option>
+                      {plans.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {formatPlanOption(p)}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
                   <Field label="Trainer Shift">
                     <select
                       value={editForm.trainer_shift}
@@ -1701,20 +1729,6 @@ export function MembersWorkspace({
                     </select>
                   </Field>
                 </div>
-                <Field label="Membership Plan">
-                  <select
-                    value={editForm.plan_id}
-                    onChange={(e) => setEditForm({ ...editForm, plan_id: e.target.value })}
-                    className={inputCls}
-                  >
-                    <option value="">Custom Plan</option>
-                    {plans.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {formatPlanOption(p)}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
                 <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
                   <input
                     type="checkbox"
@@ -1729,7 +1743,7 @@ export function MembersWorkspace({
                   <input
                     value={editForm.reason}
                     onChange={(e) => setEditForm({ ...editForm, reason: e.target.value })}
-                    placeholder="e.g. Corrected registration fee typo"
+                    placeholder="e.g. Corrected joining date typo"
                     className={inputCls}
                   />
                 </Field>
