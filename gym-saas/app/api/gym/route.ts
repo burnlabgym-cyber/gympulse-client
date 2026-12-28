@@ -960,10 +960,40 @@ export async function POST(req: NextRequest) {
         : todayStr;
       const oldExpiry = toDateStr(existing.expiry_date, "");
       const wasInactive = existing.status === "inactive";
-      const baseStart =
-        wasInactive || !oldExpiry || oldExpiry < billingDate
-          ? billingDate
-          : oldExpiry;
+
+      const rawRenewMode = str(body.renew_mode).trim().toLowerCase();
+      const rawStartDate = str(body.start_date).trim().slice(0, 10);
+
+      let baseStart: string;
+      let resolvedRenewMode: "old_date" | "new_date";
+
+      if (rawRenewMode === "old_date") {
+        if (!oldExpiry || !/^\d{4}-\d{2}-\d{2}$/.test(oldExpiry)) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error:
+                "This member has no previous expiry date. Please choose Start from New Date.",
+            },
+            { status: 400 }
+          );
+        }
+        baseStart = oldExpiry;
+        resolvedRenewMode = "old_date";
+      } else if (rawRenewMode === "new_date") {
+        baseStart = /^\d{4}-\d{2}-\d{2}$/.test(rawStartDate)
+          ? rawStartDate
+          : billingDate;
+        resolvedRenewMode = "new_date";
+      } else {
+        baseStart =
+          wasInactive || !oldExpiry || oldExpiry < billingDate
+            ? billingDate
+            : oldExpiry;
+        resolvedRenewMode =
+          oldExpiry && baseStart === oldExpiry ? "old_date" : "new_date";
+      }
+
       const newExpiry = /^\d{4}-\d{2}-\d{2}$/.test(str(body.expiry_date))
         ? str(body.expiry_date)
         : addDays(baseStart, days);
@@ -1017,7 +1047,7 @@ export async function POST(req: NextRequest) {
         trainer_shift: finalShift || null,
         class_enrolled: finalClass,
         status: "active",
-        current_cycle_start: billingDate,
+        current_cycle_start: baseStart,
         expiry_date: newExpiry,
         grace_started_at: null,
         grace_ends_at: null,
@@ -1056,7 +1086,7 @@ export async function POST(req: NextRequest) {
             plan_type: planType,
             trainer_shift: finalShift || null,
             class_enrolled: finalClass,
-            start_date: billingDate,
+            start_date: baseStart,
             expiry_date: newExpiry,
             previous_expiry_date: oldExpiry || null,
             status: "active",
@@ -1125,10 +1155,19 @@ export async function POST(req: NextRequest) {
         member_id: memberId,
         event_type: wasInactive ? "member_returned" : "membership_renewed",
         title: wasInactive ? "Inactive Member Returned" : "Membership Renewed",
-        description: `Previous expiry: ${
-          oldExpiry ? formatDateDMY(oldExpiry) : "none"
-        } → New expiry: ${formatDateDMY(newExpiry)}`,
-        metadata: { previous_expiry: oldExpiry, new_expiry: newExpiry },
+        description: `Cycle: ${formatDateDMY(baseStart)} → ${formatDateDMY(
+          newExpiry
+        )} (Previous expiry: ${oldExpiry ? formatDateDMY(oldExpiry) : "none"} • ${
+          resolvedRenewMode === "old_date"
+            ? "Continued from previous date"
+            : "Started from new date"
+        })`,
+        metadata: {
+          previous_expiry: oldExpiry,
+          cycle_start: baseStart,
+          new_expiry: newExpiry,
+          renew_mode: resolvedRenewMode,
+        },
         actor_id: user.id,
         actor_email: user.email,
         occurred_at: new Date().toISOString(),
