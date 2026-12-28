@@ -259,6 +259,27 @@ export function MembersWorkspace({
         })
       : sub;
 
+    // All Members: sort strictly by Reg # descending (newest at top, oldest at bottom; blank Reg # last)
+    if (mode === "all") {
+      return [...searched].sort((a, b) => {
+        const regA = Number(a.reg_no || 0);
+        const regB = Number(b.reg_no || 0);
+        const hasA = Number.isFinite(regA) && regA > 0;
+        const hasB = Number.isFinite(regB) && regB > 0;
+        if (hasA && hasB && regA !== regB) return regB - regA;
+        if (hasA !== hasB) return hasA ? -1 : 1;
+
+        const joinA = toDateStr(a.join_date, "");
+        const joinB = toDateStr(b.join_date, "");
+        if (joinA !== joinB) {
+          if (!joinA) return 1;
+          if (!joinB) return -1;
+          return joinB.localeCompare(joinA);
+        }
+        return (a.full_name || "").localeCompare(b.full_name || "");
+      });
+    }
+
     return sortMembersByPriority(searched, todayStr);
   }, [members, mode, subFilter, searchQuery, todayStr]);
 
@@ -759,7 +780,7 @@ export function MembersWorkspace({
         </div>
       </div>
 
-      {/* Priority-Sorted Members Table */}
+      {/* Members Table */}
       <div className="rounded-xl border bg-card/70 overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm text-left">
