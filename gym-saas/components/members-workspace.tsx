@@ -17,7 +17,6 @@ import {
 } from "lucide-react";
 import { WhatsAppAction } from "@/components/whatsapp-action";
 import {
-  addDays,
   buildFeeReminderMessage,
   buildNotificationDedupeKey,
   buildPaymentConfirmationMessage,
@@ -156,8 +155,6 @@ export function MembersWorkspace({
 
   const [renewForm, setRenewForm] = useState({
     plan_id: "",
-    renew_mode: "old_date" as "old_date" | "new_date",
-    start_date: todayStr,
     billing_date: todayStr,
     duration_days: "",
     expiry_date: "",
@@ -261,9 +258,16 @@ export function MembersWorkspace({
         })
       : sub;
 
-    // All Members: sort strictly by Reg # descending (newest at top, oldest at bottom; blank Reg # last)
+    // All Members: active/non-inactive group at top, inactive group at bottom; each sorted by Reg # descending
     if (mode === "all") {
       return [...searched].sort((a, b) => {
+        const la = getMemberLifecycle(a, todayStr);
+        const lb = getMemberLifecycle(b, todayStr);
+
+        if (la.isInactive !== lb.isInactive) {
+          return la.isInactive ? 1 : -1;
+        }
+
         const regA = Number(a.reg_no || 0);
         const regB = Number(b.reg_no || 0);
         const hasA = Number.isFinite(regA) && regA > 0;
@@ -408,15 +412,8 @@ export function MembersWorkspace({
   const openRenewModal = (m: MemberRecord) => {
     setFormError("");
     const plan = getPlanObject(m.plans);
-    const oldExp = toDateStr(m.expiry_date, "");
-    const isInactive = (m.status || "active").toLowerCase() === "inactive";
-    const defaultRenewMode: "old_date" | "new_date" =
-      !isInactive && oldExp ? "old_date" : "new_date";
-
     setRenewForm({
       plan_id: m.plan_id || plans[0]?.id || "",
-      renew_mode: defaultRenewMode,
-      start_date: todayStr,
       billing_date: todayStr,
       duration_days: "",
       expiry_date: "",
@@ -535,28 +532,10 @@ export function MembersWorkspace({
     e.preventDefault();
     if (!renewing) return;
     setFormError("");
-
-    const oldExp = toDateStr(renewing.expiry_date, "");
-    if (renewForm.renew_mode === "old_date" && !oldExp) {
-      setFormError(
-        "This member has no previous expiry date. Please choose Start from New Date."
-      );
-      return;
-    }
-    if (
-      renewForm.renew_mode === "new_date" &&
-      !/^\d{4}-\d{2}-\d{2}$/.test(renewForm.start_date)
-    ) {
-      setFormError("Please pick a valid renewal start date from the calendar.");
-      return;
-    }
     if (renewPtNeedsShift) {
       setFormError("Please choose Morning or Evening shift for Personal Training.");
       return;
     }
-
-    const submittedStartDate =
-      renewForm.renew_mode === "old_date" ? oldExp : renewForm.start_date;
 
     setSaving(true);
     try {
@@ -567,7 +546,6 @@ export function MembersWorkspace({
           action: "renew_member",
           member_id: renewing.id,
           ...renewForm,
-          start_date: submittedStartDate,
         }),
       });
       const data = await res.json();
@@ -585,11 +563,10 @@ export function MembersWorkspace({
       const paidAmt = Number(data.invoice?.paid_amount || 0);
       setToast({
         tone: "success",
-        text: `Renewed ${updated.full_name} (${formatDateDMY(
-          submittedStartDate
-        )} → ${formatDateDMY(updated.expiry_date, "")})${
-          invNo ? ` • Invoice ${invNo}` : ""
-        }.`,
+        text: `Renewed ${updated.full_name} until ${formatDateDMY(
+          updated.expiry_date,
+          ""
+        )}${invNo ? ` • Invoice ${invNo}` : ""}.`,
         waAction:
           paidAmt > 0 && updated.phone
             ? {
@@ -739,8 +716,16 @@ export function MembersWorkspace({
   const filterChips =
     mode === "expired"
       ? [
-          { id: "all", label: `All (${expiredStats.grace + expiredStats.pending + expiredStats.kept})` },
-          { id: "pending_decision", label: `Pending Decision (${expiredStats.pending})` },
+          {
+            id: "all",
+            label: `All (${
+              expiredStats.grace + expiredStats.pending + expiredStats.kept
+            })`,
+          },
+          {
+            id: "pending_decision",
+            label: `Pending Decision (${expiredStats.pending})`,
+          },
           { id: "grace_period", label: `7-Day Grace (${expiredStats.grace})` },
           { id: "kept_active", label: `Kept Active (${expiredStats.kept})` },
         ]
@@ -1037,7 +1022,9 @@ export function MembersWorkspace({
                             })}
                             label={
                               life.state === "expiring_soon"
-                                ? `Remind (${life.daysLeft === 0 ? "Today" : `${life.daysLeft}d`})`
+                                ? `Remind (${
+                                    life.daysLeft === 0 ? "Today" : `${life.daysLeft}d`
+                                  })`
                                 : life.isExpired
                                 ? "Remind"
                                 : "WhatsApp"
@@ -1060,7 +1047,10 @@ export function MembersWorkspace({
                                 onClick={() => {
                                   setFormError("");
                                   setDecisionNote("");
-                                  setDeciding({ member: m, decision: "kept_active" });
+                                  setDeciding({
+                                    member: m,
+                                    decision: "kept_active",
+                                  });
                                 }}
                                 className="px-2 py-1 text-[11px] font-semibold rounded-md border border-blue-500/35 bg-blue-500/15 text-blue-400 hover:bg-blue-500/25"
                               >
@@ -1822,334 +1812,212 @@ export function MembersWorkspace({
         </Modal>
       )}
 
-      {/* RENEW / ACTIVATE MODAL */}
-      {renewing && (() => {
-        const renewOldExpiry = toDateStr(renewing.expiry_date, "");
-        const renewOldJoin = toDateStr(renewing.join_date, "");
-        const selectedRenewPlan =
-          plans.find((x) => x.id === renewForm.plan_id) ||
-          getPlanObject(renewing.plans);
-        const overrideNum = Number(renewForm.duration_days);
-        const effectiveDays =
-          renewForm.duration_days.trim() !== "" &&
-          Number.isInteger(overrideNum) &&
-          overrideNum > 0
-            ? overrideNum
-            : Math.max(1, Number(selectedRenewPlan?.duration_days || 30));
-        const previewStartDate =
-          renewForm.renew_mode === "old_date" && renewOldExpiry
-            ? renewOldExpiry
-            : /^\d{4}-\d{2}-\d{2}$/.test(renewForm.start_date)
-            ? renewForm.start_date
-            : todayStr;
-        const hasCustomExpiry = /^\d{4}-\d{2}-\d{2}$/.test(renewForm.expiry_date);
-        const previewNewExpiry = hasCustomExpiry
-          ? renewForm.expiry_date
-          : addDays(previewStartDate, effectiveDays);
+      {/* SIMPLE RENEW / ACTIVATE MODAL */}
+      {renewing && (
+        <Modal
+          title={`${renewing.status === "inactive" ? "Activate" : "Renew"} — ${renewing.full_name}`}
+          subtitle="Creates ONE combined invoice for this billing period."
+          onClose={() => setRenewing(null)}
+        >
+          <form onSubmit={handleRenewSubmit} className="space-y-3">
+            {formError && <ErrorBox text={formError} />}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <Field label="Membership Plan">
+                <select
+                  value={renewForm.plan_id}
+                  onChange={(e) => {
+                    const p = plans.find((x) => x.id === e.target.value);
+                    setRenewForm({
+                      ...renewForm,
+                      plan_id: e.target.value,
+                      gym_fee: p?.price ? String(p.price) : renewForm.gym_fee,
+                    });
+                  }}
+                  className={inputCls}
+                >
+                  <option value="">Custom Plan</option>
+                  {plans.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {formatPlanOption(p)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Billing Date">
+                <input
+                  type="date"
+                  value={renewForm.billing_date}
+                  onChange={(e) =>
+                    setRenewForm({ ...renewForm, billing_date: e.target.value })
+                  }
+                  className={inputCls}
+                />
+              </Field>
+            </div>
 
-        return (
-          <Modal
-            title={`${renewing.status === "inactive" ? "Activate" : "Renew"} — ${renewing.full_name}`}
-            subtitle="Choose whether to continue from the previous date or start from a new date."
-            onClose={() => setRenewing(null)}
-          >
-            <form onSubmit={handleRenewSubmit} className="space-y-3">
-              {formError && <ErrorBox text={formError} />}
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Duration Override (days)">
+                <input
+                  type="number"
+                  min={1}
+                  value={renewForm.duration_days}
+                  onChange={(e) =>
+                    setRenewForm({ ...renewForm, duration_days: e.target.value })
+                  }
+                  placeholder="Auto (plan days)"
+                  className={inputCls}
+                />
+              </Field>
+              <Field label="Custom New Expiry">
+                <input
+                  type="date"
+                  value={renewForm.expiry_date}
+                  onChange={(e) =>
+                    setRenewForm({ ...renewForm, expiry_date: e.target.value })
+                  }
+                  className={inputCls}
+                />
+              </Field>
+            </div>
 
-              {/* RENEWAL START DATE CHOICE */}
-              <div className="rounded-lg border border-blue-500/30 bg-blue-500/5 p-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <span className="font-semibold text-blue-400">
-                    Renewal Start Date — Choose Option
-                  </span>
-                  <span className="text-muted-foreground font-mono">
-                    {renewOldExpiry
-                      ? `Old Expiry: ${formatDateDMY(renewOldExpiry)}`
-                      : "No previous expiry"}
-                    {renewOldJoin ? ` • Joined: ${formatDateDMY(renewOldJoin)}` : ""}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={!renewOldExpiry}
-                    onClick={() =>
-                      setRenewForm({ ...renewForm, renew_mode: "old_date" })
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <Field label="Registration Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.registration_fee}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, registration_fee: e.target.value })
                     }
-                    className={`p-2.5 rounded-lg border text-left transition-colors ${
-                      !renewOldExpiry
-                        ? "opacity-50 cursor-not-allowed bg-muted/30"
-                        : renewForm.renew_mode === "old_date"
-                        ? "border-emerald-500 bg-emerald-500/15 ring-1 ring-emerald-500/40"
-                        : "bg-background hover:bg-muted"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold flex items-center gap-1.5">
-                      <span
-                        className={`h-2.5 w-2.5 rounded-full border ${
-                          renewForm.renew_mode === "old_date" && renewOldExpiry
-                            ? "bg-emerald-500 border-emerald-500"
-                            : "border-muted-foreground"
-                        }`}
-                      />
-                      Continue from Old Date
-                    </div>
-                    <div className="text-[11px] font-mono text-muted-foreground mt-1 pl-4">
-                      {renewOldExpiry
-                        ? formatDateDMY(renewOldExpiry)
-                        : "No previous date saved"}
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRenewForm({ ...renewForm, renew_mode: "new_date" })
-                    }
-                    className={`p-2.5 rounded-lg border text-left transition-colors ${
-                      renewForm.renew_mode === "new_date"
-                        ? "border-emerald-500 bg-emerald-500/15 ring-1 ring-emerald-500/40"
-                        : "bg-background hover:bg-muted"
-                    }`}
-                  >
-                    <div className="text-xs font-semibold flex items-center gap-1.5">
-                      <span
-                        className={`h-2.5 w-2.5 rounded-full border ${
-                          renewForm.renew_mode === "new_date"
-                            ? "bg-emerald-500 border-emerald-500"
-                            : "border-muted-foreground"
-                        }`}
-                      />
-                      Start from New Date
-                    </div>
-                    <div className="text-[11px] text-muted-foreground mt-1 pl-4">
-                      Pick from calendar below
-                    </div>
-                  </button>
-                </div>
-
-                {renewForm.renew_mode === "new_date" && (
-                  <Field label="Select New Start Date (Calendar)">
-                    <input
-                      type="date"
-                      required
-                      value={renewForm.start_date}
-                      onChange={(e) =>
-                        setRenewForm({ ...renewForm, start_date: e.target.value })
-                      }
-                      className={inputCls}
-                    />
-                  </Field>
-                )}
-
-                <div className="rounded-md bg-background/80 border px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground">New Membership Cycle:</span>
-                  <span className="font-mono font-semibold text-emerald-500">
-                    {formatDateDMY(previewStartDate)} → {formatDateDMY(previewNewExpiry)}
-                    {hasCustomExpiry ? " (Custom)" : ` (+${effectiveDays}d)`}
-                  </span>
-                </div>
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Gym Membership Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.gym_fee}
+                    onChange={(e) => setRenewForm({ ...renewForm, gym_fee: e.target.value })}
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Morning Class Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.class_fee}
+                    onChange={(e) => setRenewForm({ ...renewForm, class_fee: e.target.value })}
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Personal Training Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.pt_fee}
+                    onChange={(e) => setRenewForm({ ...renewForm, pt_fee: e.target.value })}
+                    className={inputCls}
+                  />
+                </Field>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <Field label="Membership Plan">
+              <div className="grid grid-cols-3 gap-2.5">
+                <Field
+                  label={`PT Shift${
+                    renewing.trainer_shift
+                      ? ` (Prev: ${
+                          renewing.trainer_shift === "evening"
+                            ? "Evening"
+                            : "Morning"
+                        })`
+                      : ""
+                  }`}
+                >
                   <select
-                    value={renewForm.plan_id}
-                    onChange={(e) => {
-                      const p = plans.find((x) => x.id === e.target.value);
-                      setRenewForm({
-                        ...renewForm,
-                        plan_id: e.target.value,
-                        gym_fee: p?.price ? String(p.price) : renewForm.gym_fee,
-                      });
-                    }}
+                    value={renewForm.pt_shift}
+                    onChange={(e) => setRenewForm({ ...renewForm, pt_shift: e.target.value })}
+                    className={`${inputCls} ${
+                      renewPtNeedsShift
+                        ? "border-amber-500 ring-1 ring-amber-500/40"
+                        : ""
+                    }`}
+                  >
+                    <option value="">Select shift...</option>
+                    <option value="morning">Morning</option>
+                    <option value="evening">Evening</option>
+                  </select>
+                  {renewPtNeedsShift && (
+                    <span className="block text-[10px] text-amber-400 mt-0.5">
+                      Required for PT fee
+                    </span>
+                  )}
+                </Field>
+                <Field label="Discount (Rs)">
+                  <input
+                    type="number"
+                    min={0}
+                    value={renewForm.discount_amount}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, discount_amount: e.target.value })
+                    }
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Payment Method">
+                  <select
+                    value={renewForm.payment_method}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, payment_method: e.target.value })
+                    }
                     className={inputCls}
                   >
-                    <option value="">Custom Plan</option>
-                    {plans.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {formatPlanOption(p)}
+                    {PAYMENT_METHODS.map((pm) => (
+                      <option key={pm.value} value={pm.value}>
+                        {pm.label}
                       </option>
                     ))}
                   </select>
                 </Field>
-                <Field label="Payment / Invoice Date (Receipt date)">
-                  <input
-                    type="date"
-                    value={renewForm.billing_date}
-                    onChange={(e) =>
-                      setRenewForm({ ...renewForm, billing_date: e.target.value })
-                    }
-                    className={inputCls}
-                  />
-                </Field>
               </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <Field label="Duration Override (days)">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs">
+                <span>
+                  Grand Total:{" "}
+                  <strong className="text-emerald-500">
+                    {formatCurrency(renewPreview.total)}
+                  </strong>
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground">Paid Now:</span>
                   <input
                     type="number"
-                    min={1}
-                    value={renewForm.duration_days}
+                    min={0}
+                    max={renewPreview.total}
+                    value={renewForm.paid_amount}
                     onChange={(e) =>
-                      setRenewForm({ ...renewForm, duration_days: e.target.value })
+                      setRenewForm({ ...renewForm, paid_amount: e.target.value })
                     }
-                    placeholder={`Auto (${Number(selectedRenewPlan?.duration_days || 30)}d)`}
-                    className={inputCls}
+                    placeholder={`Full (${renewPreview.total})`}
+                    className="w-28 p-1.5 text-xs border rounded-md bg-background"
                   />
-                </Field>
-                <Field label="Custom New Expiry (Optional)">
-                  <input
-                    type="date"
-                    value={renewForm.expiry_date}
-                    onChange={(e) =>
-                      setRenewForm({ ...renewForm, expiry_date: e.target.value })
-                    }
-                    className={inputCls}
-                  />
-                </Field>
+                </div>
               </div>
+            </div>
 
-              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2.5">
-                <div className="grid grid-cols-2 gap-2.5">
-                  <Field label="Registration Fee (Rs or Nil)">
-                    <input
-                      type="text"
-                      value={renewForm.registration_fee}
-                      onChange={(e) =>
-                        setRenewForm({ ...renewForm, registration_fee: e.target.value })
-                      }
-                      className={inputCls}
-                    />
-                  </Field>
-                  <Field label="Gym Membership Fee (Rs or Nil)">
-                    <input
-                      type="text"
-                      value={renewForm.gym_fee}
-                      onChange={(e) => setRenewForm({ ...renewForm, gym_fee: e.target.value })}
-                      className={inputCls}
-                    />
-                  </Field>
-                  <Field label="Morning Class Fee (Rs or Nil)">
-                    <input
-                      type="text"
-                      value={renewForm.class_fee}
-                      onChange={(e) => setRenewForm({ ...renewForm, class_fee: e.target.value })}
-                      className={inputCls}
-                    />
-                  </Field>
-                  <Field label="Personal Training Fee (Rs or Nil)">
-                    <input
-                      type="text"
-                      value={renewForm.pt_fee}
-                      onChange={(e) => setRenewForm({ ...renewForm, pt_fee: e.target.value })}
-                      className={inputCls}
-                    />
-                  </Field>
-                </div>
-                <div className="grid grid-cols-3 gap-2.5">
-                  <Field
-                    label={`PT Shift${
-                      renewing.trainer_shift
-                        ? ` (Prev: ${
-                            renewing.trainer_shift === "evening"
-                              ? "Evening"
-                              : "Morning"
-                          })`
-                        : ""
-                    }`}
-                  >
-                    <select
-                      value={renewForm.pt_shift}
-                      onChange={(e) => setRenewForm({ ...renewForm, pt_shift: e.target.value })}
-                      className={`${inputCls} ${
-                        renewPtNeedsShift
-                          ? "border-amber-500 ring-1 ring-amber-500/40"
-                          : ""
-                      }`}
-                    >
-                      <option value="">Select shift...</option>
-                      <option value="morning">Morning</option>
-                      <option value="evening">Evening</option>
-                    </select>
-                    {renewPtNeedsShift && (
-                      <span className="block text-[10px] text-amber-400 mt-0.5">
-                        Required for PT fee
-                      </span>
-                    )}
-                  </Field>
-                  <Field label="Discount (Rs)">
-                    <input
-                      type="number"
-                      min={0}
-                      value={renewForm.discount_amount}
-                      onChange={(e) =>
-                        setRenewForm({ ...renewForm, discount_amount: e.target.value })
-                      }
-                      className={inputCls}
-                    />
-                  </Field>
-                  <Field label="Payment Method">
-                    <select
-                      value={renewForm.payment_method}
-                      onChange={(e) =>
-                        setRenewForm({ ...renewForm, payment_method: e.target.value })
-                      }
-                      className={inputCls}
-                    >
-                      {PAYMENT_METHODS.map((pm) => (
-                        <option key={pm.value} value={pm.value}>
-                          {pm.label}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs">
-                  <span>
-                    Grand Total:{" "}
-                    <strong className="text-emerald-500">
-                      {formatCurrency(renewPreview.total)}
-                    </strong>
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground">Paid Now:</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={renewPreview.total}
-                      value={renewForm.paid_amount}
-                      onChange={(e) =>
-                        setRenewForm({ ...renewForm, paid_amount: e.target.value })
-                      }
-                      placeholder={`Full (${renewPreview.total})`}
-                      className="w-28 p-1.5 text-xs border rounded-md bg-background"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setRenewing(null)}
-                  className="px-4 py-2 text-xs font-medium border rounded-lg hover:bg-muted"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
-                >
-                  {saving ? "Processing..." : "Confirm & Generate Invoice"}
-                </button>
-              </div>
-            </form>
-          </Modal>
-        );
-      })()}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRenewing(null)}
+                className="px-4 py-2 text-xs font-medium border rounded-lg hover:bg-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+              >
+                {saving ? "Processing..." : "Confirm & Generate Invoice"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
 
       {/* OWNER EXPIRY DECISION MODAL */}
       {deciding && (
