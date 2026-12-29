@@ -626,13 +626,13 @@ export function getMemberLifecycle(
  * 4. Expiring Soon (0-2d left)
  * 5. Active with unpaid dues
  * 6. Active & paid with more time remaining (soonest first)
- * 7. Inactive (oldest / longest-expired first, newest at the bottom)
+ * 7. Inactive (grouped at the bottom, sorted by Reg # descending — highest/newest first, oldest last; blank Reg # at the end)
  */
 export function sortMembersByPriority<
   T extends Pick<
     MemberRecord,
     "status" | "expiry_date" | "due_amount" | "owner_decision_status"
-  >
+  > & { reg_no?: number | null; join_date?: string | null }
 >(members: T[], todayStr: string): T[] {
   const rank = (life: MemberLifecycle, due: number) => {
     if (life.state === "pending_decision") return 0;
@@ -658,6 +658,21 @@ export function sortMembersByPriority<
       if (la.daysLeft !== lb.daysLeft) return la.daysLeft - lb.daysLeft;
       if ((dueA > 0) !== (dueB > 0)) return dueA > 0 ? -1 : 1;
       return dueB - dueA;
+    }
+
+    const regA = Number(a.reg_no || 0);
+    const regB = Number(b.reg_no || 0);
+    const hasA = Number.isFinite(regA) && regA > 0;
+    const hasB = Number.isFinite(regB) && regB > 0;
+    if (hasA && hasB && regA !== regB) return regB - regA;
+    if (hasA !== hasB) return hasA ? -1 : 1;
+
+    const joinA = toDateStr(a.join_date, "");
+    const joinB = toDateStr(b.join_date, "");
+    if (joinA !== joinB) {
+      if (!joinA) return 1;
+      if (!joinB) return -1;
+      return joinB.localeCompare(joinA);
     }
 
     const aHasExpiry = Boolean(toDateStr(a.expiry_date, ""));
