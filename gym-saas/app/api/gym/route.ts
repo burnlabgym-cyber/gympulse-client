@@ -1015,6 +1015,17 @@ export async function POST(req: NextRequest) {
         otherDesc: str(body.other_desc),
       });
 
+      if (items.length === 0) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "Enter at least one fee greater than Rs. 0 to generate an invoice.",
+          },
+          { status: 400 }
+        );
+      }
+
       const discountAmount = Math.max(0, Number(body.discount_amount || 0));
       const subtotal = items.reduce((s, it) => s + it.amount, 0);
       if (discountAmount > subtotal) {
@@ -1106,36 +1117,33 @@ export async function POST(req: NextRequest) {
         membershipId = curM?.id || null;
       }
 
-      let invoiceResult: Record<string, unknown> | null = null;
-      if (items.length > 0) {
-        const { data: rpcRes, error: rpcError } = await supabase.rpc(
-          "record_payment_with_invoice",
-          {
-            p_gym_id: gym.id,
-            p_member_id: memberId,
-            p_membership_id: membershipId,
-            p_billing_date: billingDate,
-            p_items: items,
-            p_discount_amount: discountAmount,
-            p_paid_amount: paidAmount,
-            p_payment_method: str(body.payment_method).trim() || "cash",
-            p_notes:
-              str(body.notes).trim() ||
-              (wasInactive
-                ? "Reactivated Membership"
-                : `Membership Renewal (+${days}d)`),
-            p_idempotency_key: str(body.idempotency_key).trim() || null,
-          }
-        );
-
-        if (rpcError) {
-          return NextResponse.json(
-            { ok: false, error: rpcError.message },
-            { status: 400 }
-          );
+      const { data: rpcRes, error: rpcError } = await supabase.rpc(
+        "record_payment_with_invoice",
+        {
+          p_gym_id: gym.id,
+          p_member_id: memberId,
+          p_membership_id: membershipId,
+          p_billing_date: billingDate,
+          p_items: items,
+          p_discount_amount: discountAmount,
+          p_paid_amount: paidAmount,
+          p_payment_method: str(body.payment_method).trim() || "cash",
+          p_notes:
+            str(body.notes).trim() ||
+            (wasInactive
+              ? "Reactivated Membership"
+              : `Membership Renewal (+${days}d)`),
+          p_idempotency_key: str(body.idempotency_key).trim() || null,
         }
-        invoiceResult = (rpcRes || null) as Record<string, unknown> | null;
+      );
+
+      if (rpcError) {
+        return NextResponse.json(
+          { ok: false, error: rpcError.message },
+          { status: 400 }
+        );
       }
+      const invoiceResult = (rpcRes || null) as Record<string, unknown> | null;
 
       const { error: memUpdErr } = await supabase
         .from("members")
