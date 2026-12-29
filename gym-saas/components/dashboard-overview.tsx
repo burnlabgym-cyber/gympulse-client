@@ -307,12 +307,40 @@ export function DashboardOverview({
     e.preventDefault();
     if (!renewing) return;
     setFormError("");
-    if (renewPtNeedsShift) {
-      setFormError(
-        "Please choose Morning or Evening shift for Personal Training."
-      );
+
+    const regFeeCheck = parseOptionalAmount(renewForm.registration_fee);
+    const gymFeeCheck = parseOptionalAmount(renewForm.gym_fee);
+    const classFeeCheck = parseOptionalAmount(renewForm.class_fee);
+    const ptFeeCheck = parseOptionalAmount(renewForm.pt_fee);
+
+    if (
+      regFeeCheck.invalid ||
+      gymFeeCheck.invalid ||
+      classFeeCheck.invalid ||
+      ptFeeCheck.invalid
+    ) {
+      const msg = "Fee fields must be valid positive numbers, blank, or Nil.";
+      setFormError(msg);
+      setToast({ tone: "error", text: msg });
       return;
     }
+
+    if (renewPreview.subtotal <= 0) {
+      const msg =
+        "Enter at least one fee greater than Rs. 0 to generate an invoice.";
+      setFormError(msg);
+      setToast({ tone: "error", text: msg });
+      return;
+    }
+
+    if (renewPtNeedsShift) {
+      const msg =
+        "Please choose Morning or Evening shift for Personal Training.";
+      setFormError(msg);
+      setToast({ tone: "error", text: msg });
+      return;
+    }
+
     setSaving(true);
     try {
       const res = await fetch("/api/gym", {
@@ -326,7 +354,9 @@ export function DashboardOverview({
       });
       const data = await res.json();
       if (!data.ok) {
-        setFormError(data.error || "Could not renew member.");
+        const msg = data.error || "Could not renew member.";
+        setFormError(msg);
+        setToast({ tone: "error", text: msg });
         return;
       }
       const updated = data.member as MemberRecord;
@@ -353,7 +383,11 @@ export function DashboardOverview({
         text: `Renewed ${updated.full_name} until ${formatDateDMY(
           updated.expiry_date,
           ""
-        )}${invNo ? ` • Invoice ${invNo}` : ""}.`,
+        )}${
+          invNo
+            ? ` • Invoice ${invNo} (${formatDateDMY(renewForm.billing_date)})`
+            : ""
+        }.`,
         waAction:
           paidAmt > 0 && updated.phone
             ? {
@@ -377,7 +411,9 @@ export function DashboardOverview({
       });
       router.refresh();
     } catch {
-      setFormError("Network error. Please try again.");
+      const msg = "Network error. Please try again.";
+      setFormError(msg);
+      setToast({ tone: "error", text: msg });
     } finally {
       setSaving(false);
     }
@@ -1606,7 +1642,6 @@ export function DashboardOverview({
           onClose={() => setRenewing(null)}
         >
           <form onSubmit={handleRenewSubmit} className="space-y-3">
-            {formError && <ErrorBox text={formError} />}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <Field label="Membership Plan">
                 <select
@@ -1781,6 +1816,11 @@ export function DashboardOverview({
                   <strong className="text-emerald-500">
                     {formatCurrency(renewPreview.total)}
                   </strong>
+                  {renewPreview.subtotal <= 0 && (
+                    <span className="ml-1.5 text-[10px] text-amber-400 font-medium">
+                      (enter at least one fee)
+                    </span>
+                  )}
                 </span>
                 <div className="flex items-center gap-2">
                   <span className="text-muted-foreground">Paid Now:</span>
@@ -1798,6 +1838,8 @@ export function DashboardOverview({
                 </div>
               </div>
             </div>
+
+            {formError && <ErrorBox text={formError} />}
 
             <div className="flex justify-end gap-2 pt-2">
               <button
