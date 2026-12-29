@@ -17,6 +17,7 @@ import {
   History,
   Plus,
   Receipt,
+  RefreshCw,
   Settings,
   Trash2,
   UserCheck,
@@ -29,12 +30,17 @@ import { WhatsAppAction } from "@/components/whatsapp-action";
 import {
   buildFeeReminderMessage,
   buildNotificationDedupeKey,
+  buildPaymentConfirmationMessage,
+  buildStatusDecisionMessage,
   formatCurrency,
   formatDateDMY,
   formatDateTimePKT,
+  formatPlanOption,
   getMemberLifecycle,
   getPlanObject,
   pad2,
+  parseOptionalAmount,
+  PAYMENT_METHODS,
   PLAN_TYPES,
   toDateStr,
   type GymRecord,
@@ -100,6 +106,21 @@ interface DashboardOverviewProps {
   initialNotifications: NotificationRecord[];
 }
 
+interface ToastState {
+  tone: "success" | "error";
+  text: string;
+  waAction?: {
+    memberId: string;
+    phone: string;
+    type: NotificationRecord["notification_type"];
+    dedupeKey: string;
+    message: string;
+    label: string;
+    invoiceId?: string | null;
+    paymentId?: string | null;
+  };
+}
+
 export function DashboardOverview({
   gym,
   isOwner,
@@ -113,12 +134,19 @@ export function DashboardOverview({
   const [isPendingMonth, startTransition] = useTransition();
   const [gymInfo, setGymInfo] = useState<GymRecord>(gym);
   const [plans, setPlans] = useState<PlanRecord[]>(initialPlans);
+  const [followUps, setFollowUps] = useState<MemberRecord[]>(followUpMembers);
   const [notifications, setNotifications] =
     useState<NotificationRecord[]>(initialNotifications);
   const [followUpTab, setFollowUpTab] = useState<
     "all" | "overdue" | "due7" | "dues"
   >("all");
   const [viewingMember, setViewingMember] = useState<MemberRecord | null>(null);
+  const [renewing, setRenewing] = useState<MemberRecord | null>(null);
+  const [deciding, setDeciding] = useState<{
+    member: MemberRecord;
+    decision: "kept_active" | "marked_inactive";
+  } | null>(null);
+  const [decisionNote, setDecisionNote] = useState("");
 
   const [editingGym, setEditingGym] = useState(false);
   const [gymForm, setGymForm] = useState({
@@ -137,20 +165,38 @@ export function DashboardOverview({
     price: "",
   });
 
+  const [renewForm, setRenewForm] = useState({
+    plan_id: "",
+    billing_date: todayStr,
+    duration_days: "",
+    expiry_date: "",
+    registration_fee: "0",
+    gym_fee: "",
+    class_fee: "",
+    pt_fee: "",
+    pt_shift: "",
+    discount_amount: "0",
+    paid_amount: "",
+    payment_method: "cash",
+    notes: "",
+    idempotency_key: "",
+  });
+
   const [saving, setSaving] = useState(false);
   const [togglingBio, setTogglingBio] = useState(false);
   const [busyPlanId, setBusyPlanId] = useState<string | null>(null);
   const [formError, setFormError] = useState("");
-  const [toast, setToast] = useState<{
-    tone: "success" | "error";
-    text: string;
-  } | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  useEffect(() => {
+    setFollowUps(followUpMembers);
+  }, [followUpMembers]);
 
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(
       () => setToast(null),
-      toast.tone === "error" ? 4000 : 2500
+      toast.waAction ? 6000 : toast.tone === "error" ? 4000 : 2500
     );
     return () => clearTimeout(timer);
   }, [toast]);
@@ -186,18 +232,18 @@ export function DashboardOverview({
     let overdue = 0;
     let due7 = 0;
     let dues = 0;
-    for (const m of followUpMembers) {
+    for (const m of followUps) {
       const life = getMemberLifecycle(m, todayStr);
       const hasExpiry = Boolean(toDateStr(m.expiry_date, ""));
       if (life.isExpired) overdue += 1;
       if (!life.isExpired && hasExpiry && life.daysLeft <= 7) due7 += 1;
       if (Number(m.due_amount || 0) > 0) dues += 1;
     }
-    return { all: followUpMembers.length, overdue, due7, dues };
-  }, [followUpMembers, todayStr]);
+    return { all: followUps.length, overdue, due7, dues };
+  }, [followUps, todayStr]);
 
   const visibleFollowUps = useMemo(() => {
-    return followUpMembers.filter((m) => {
+    return followUps.filter((m) => {
       const life = getMemberLifecycle(m, todayStr);
       const hasExpiry = Boolean(toDateStr(m.expiry_date, ""));
       if (followUpTab === "overdue") return life.isExpired;
@@ -206,7 +252,204 @@ export function DashboardOverview({
       if (followUpTab === "dues") return Number(m.due_amount || 0) > 0;
       return true;
     });
-  }, [followUpMembers, followUpTab, todayStr]);
+  }, [followUps, followUpTab, todayStr]);
+
+  const renewPreview = useMemo(() => {
+    const r = parseOptionalAmount(renewForm.registration_fee);
+    const g = parseOptionalAmount(renewForm.gym_fee);
+    const c = parseOptionalAmount(renewForm.class_fee);
+    const p = parseOptionalAmount(renewForm.pt_fee);
+    const subtotal = r.value + g.value + c.value + p.value;
+    const discount = Math.max(0, Number(renewForm.discount_amount || 0));
+    return {
+      subtotal,
+      discount,
+      total: Math.max(0, subtotal - discount),
+    };
+  }, [
+    renewForm.registration_fee,
+    renewForm.gym_fee,
+    renewForm.class_fee,
+    renewForm.pt_fee,
+    renewForm.discount_amount,
+  ]);
+
+  const renewPtNeedsShift =
+    !parseOptionalAmount(renewForm.pt_fee).invalid &&
+    parseOptionalAmount(renewForm.pt_fee).value > 0 &&
+    renewForm.pt_shift !== "morning" &&
+    renewForm.pt_shift !== "evening";
+
+  const openRenewModal = (m: MemberRecord) => {
+    setFormError("");
+    const plan = getPlanObject(m.plans);
+    setRenewForm({
+      plan_id: m.plan_id || plans[0]?.id || "",
+      billing_date: todayStr,
+      duration_days: "",
+      expiry_date: "",
+      registration_fee: "0",
+      gym_fee: plan?.price ? String(plan.price) : "",
+      class_fee: "",
+      pt_fee: "",
+      pt_shift: "",
+      discount_amount: "0",
+      paid_amount: "",
+      payment_method: "cash",
+      notes: "",
+      idempotency_key: crypto.randomUUID(),
+    });
+    setViewingMember(null);
+    setRenewing(m);
+  };
+
+  const handleRenewSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renewing) return;
+    setFormError("");
+    if (renewPtNeedsShift) {
+      setFormError(
+        "Please choose Morning or Evening shift for Personal Training."
+      );
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/gym", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "renew_member",
+          member_id: renewing.id,
+          ...renewForm,
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setFormError(data.error || "Could not renew member.");
+        return;
+      }
+      const updated = data.member as MemberRecord;
+      const updatedLife = getMemberLifecycle(updated, todayStr);
+      const updatedExp = toDateStr(updated.expiry_date, "");
+      const updatedDue = Number(updated.due_amount || 0);
+      const stillNeedsFollowUp =
+        !updatedLife.isInactive &&
+        (updatedLife.isExpired ||
+          updatedDue > 0 ||
+          (Boolean(updatedExp) && updatedLife.daysLeft <= 7));
+
+      setFollowUps((prev) =>
+        stillNeedsFollowUp
+          ? prev.map((x) => (x.id === updated.id ? updated : x))
+          : prev.filter((x) => x.id !== updated.id)
+      );
+      setRenewing(null);
+
+      const invNo = String(data.invoice?.invoice_no || "");
+      const paidAmt = Number(data.invoice?.paid_amount || 0);
+      setToast({
+        tone: "success",
+        text: `Renewed ${updated.full_name} until ${formatDateDMY(
+          updated.expiry_date,
+          ""
+        )}${invNo ? ` • Invoice ${invNo}` : ""}.`,
+        waAction:
+          paidAmt > 0 && updated.phone
+            ? {
+                memberId: updated.id,
+                phone: updated.phone,
+                type: "payment_confirmation",
+                dedupeKey: buildNotificationDedupeKey(
+                  updated.id,
+                  "payment_confirmation",
+                  String(data.invoice?.payment_id || invNo)
+                ),
+                message: buildPaymentConfirmationMessage({
+                  gymName,
+                  memberName: updated.full_name || "Member",
+                }),
+                label: "Send Payment Confirmation",
+                invoiceId: data.invoice?.invoice_id || null,
+                paymentId: data.invoice?.payment_id || null,
+              }
+            : undefined,
+      });
+      router.refresh();
+    } catch {
+      setFormError("Network error. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDecisionSubmit = async () => {
+    if (!deciding) return;
+    setSaving(true);
+    setFormError("");
+    try {
+      const res = await fetch("/api/gym", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "owner_decision",
+          member_id: deciding.member.id,
+          decision: deciding.decision,
+          notes: decisionNote,
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setFormError(data.error || "Could not record decision.");
+        return;
+      }
+      const updated = data.member as MemberRecord;
+      const decisionType = deciding.decision;
+
+      setFollowUps((prev) =>
+        decisionType === "marked_inactive"
+          ? prev.filter((x) => x.id !== updated.id)
+          : prev.map((x) => (x.id === updated.id ? updated : x))
+      );
+      setDeciding(null);
+      setDecisionNote("");
+      setToast({
+        tone: "success",
+        text: `${updated.full_name} ${
+          decisionType === "marked_inactive" ? "marked Inactive" : "kept Active"
+        }`,
+        waAction: updated.phone
+          ? {
+              memberId: updated.id,
+              phone: updated.phone,
+              type:
+                decisionType === "marked_inactive"
+                  ? "status_inactive"
+                  : "status_active",
+              dedupeKey: buildNotificationDedupeKey(
+                updated.id,
+                decisionType === "marked_inactive"
+                  ? "status_inactive"
+                  : "status_active",
+                todayStr
+              ),
+              message: buildStatusDecisionMessage({
+                gymName,
+                memberName: updated.full_name || "Member",
+                decision: decisionType,
+                expiryDate: toDateStr(updated.expiry_date, ""),
+              }),
+              label: "Notify on WhatsApp",
+            }
+          : undefined,
+      });
+      router.refresh();
+    } catch {
+      setFormError("Network error. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const currentMonthKey = todayStr.slice(0, 7);
   const currentYear = Number(currentMonthKey.slice(0, 4));
@@ -994,7 +1237,10 @@ export function DashboardOverview({
                   const expStr = toDateStr(m.expiry_date, "");
                   const dueAmt = Number(m.due_amount || 0);
                   const isDueSoon7 =
-                    !life.isExpired && expStr && life.daysLeft >= 3 && life.daysLeft <= 7;
+                    !life.isExpired &&
+                    Boolean(expStr) &&
+                    life.daysLeft >= 3 &&
+                    life.daysLeft <= 7;
                   const reminderType: NotificationRecord["notification_type"] =
                     life.state === "grace_period" ||
                     life.state === "pending_decision"
@@ -1095,6 +1341,15 @@ export function DashboardOverview({
                       </td>
                       <td className="p-3">
                         <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openRenewModal(m)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 hover:bg-emerald-500/25"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            Renew
+                          </button>
+
                           <WhatsAppAction
                             memberId={m.id}
                             phone={m.phone}
@@ -1128,6 +1383,43 @@ export function DashboardOverview({
                                 : "border-amber-500/40 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25"
                             }`}
                           />
+
+                          {isOwner && life.needsOwnerDecision && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFormError("");
+                                setDecisionNote("");
+                                setDeciding({
+                                  member: m,
+                                  decision: "kept_active",
+                                });
+                              }}
+                              className="px-2 py-1 text-[11px] font-semibold rounded-md border border-blue-500/35 bg-blue-500/15 text-blue-400 hover:bg-blue-500/25"
+                            >
+                              Keep Active
+                            </button>
+                          )}
+
+                          {isOwner &&
+                            (life.needsOwnerDecision ||
+                              life.state === "kept_active") && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFormError("");
+                                  setDecisionNote("");
+                                  setDeciding({
+                                    member: m,
+                                    decision: "marked_inactive",
+                                  });
+                                }}
+                                className="px-2 py-1 text-[11px] font-semibold rounded-md border border-rose-500/35 bg-rose-500/15 text-rose-400 hover:bg-rose-500/25"
+                              >
+                                Make Inactive
+                              </button>
+                            )}
+
                           <button
                             type="button"
                             onClick={() => setViewingMember(m)}
@@ -1136,6 +1428,7 @@ export function DashboardOverview({
                             <Eye className="h-3 w-3" />
                             View
                           </button>
+
                           <Link
                             href={`/protected/members/${m.id}`}
                             className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-500/30 text-blue-400 hover:bg-blue-500/10"
@@ -1275,13 +1568,23 @@ export function DashboardOverview({
               )}
 
               <div className="flex flex-wrap justify-between items-center gap-2 pt-2 border-t">
-                <Link
-                  href={`/protected/members/${viewingMember.id}`}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/35 text-blue-400 font-semibold hover:bg-blue-500/10"
-                >
-                  <History className="h-3.5 w-3.5" />
-                  Open Full History
-                </Link>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openRenewModal(viewingMember)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-500 border border-emerald-500/35 font-semibold hover:bg-emerald-500/25"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Renew
+                  </button>
+                  <Link
+                    href={`/protected/members/${viewingMember.id}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-500/35 text-blue-400 font-semibold hover:bg-blue-500/10"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    Open Full History
+                  </Link>
+                </div>
                 <button
                   type="button"
                   onClick={() => setViewingMember(null)}
@@ -1294,6 +1597,278 @@ export function DashboardOverview({
           </Modal>
         );
       })()}
+
+      {/* SIMPLE RENEW MODAL */}
+      {renewing && (
+        <Modal
+          title={`Renew — ${renewing.full_name}`}
+          subtitle="Creates ONE combined invoice for this billing period."
+          onClose={() => setRenewing(null)}
+        >
+          <form onSubmit={handleRenewSubmit} className="space-y-3">
+            {formError && <ErrorBox text={formError} />}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <Field label="Membership Plan">
+                <select
+                  value={renewForm.plan_id}
+                  onChange={(e) => {
+                    const p = plans.find((x) => x.id === e.target.value);
+                    setRenewForm({
+                      ...renewForm,
+                      plan_id: e.target.value,
+                      gym_fee: p?.price ? String(p.price) : renewForm.gym_fee,
+                    });
+                  }}
+                  className={inputCls}
+                >
+                  <option value="">Custom Plan</option>
+                  {plans.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {formatPlanOption(p)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Billing Date">
+                <input
+                  type="date"
+                  value={renewForm.billing_date}
+                  onChange={(e) =>
+                    setRenewForm({ ...renewForm, billing_date: e.target.value })
+                  }
+                  className={inputCls}
+                />
+              </Field>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="Duration Override (days)">
+                <input
+                  type="number"
+                  min={1}
+                  value={renewForm.duration_days}
+                  onChange={(e) =>
+                    setRenewForm({ ...renewForm, duration_days: e.target.value })
+                  }
+                  placeholder="Auto (plan days)"
+                  className={inputCls}
+                />
+              </Field>
+              <Field label="Custom New Expiry">
+                <input
+                  type="date"
+                  value={renewForm.expiry_date}
+                  onChange={(e) =>
+                    setRenewForm({ ...renewForm, expiry_date: e.target.value })
+                  }
+                  className={inputCls}
+                />
+              </Field>
+            </div>
+
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <Field label="Registration Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.registration_fee}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, registration_fee: e.target.value })
+                    }
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Gym Membership Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.gym_fee}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, gym_fee: e.target.value })
+                    }
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Morning Class Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.class_fee}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, class_fee: e.target.value })
+                    }
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Personal Training Fee (Rs or Nil)">
+                  <input
+                    type="text"
+                    value={renewForm.pt_fee}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, pt_fee: e.target.value })
+                    }
+                    className={inputCls}
+                  />
+                </Field>
+              </div>
+              <div className="grid grid-cols-3 gap-2.5">
+                <Field
+                  label={`PT Shift${
+                    renewing.trainer_shift
+                      ? ` (Prev: ${
+                          renewing.trainer_shift === "evening"
+                            ? "Evening"
+                            : "Morning"
+                        })`
+                      : ""
+                  }`}
+                >
+                  <select
+                    value={renewForm.pt_shift}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, pt_shift: e.target.value })
+                    }
+                    className={`${inputCls} ${
+                      renewPtNeedsShift
+                        ? "border-amber-500 ring-1 ring-amber-500/40"
+                        : ""
+                    }`}
+                  >
+                    <option value="">Select shift...</option>
+                    <option value="morning">Morning</option>
+                    <option value="evening">Evening</option>
+                  </select>
+                  {renewPtNeedsShift && (
+                    <span className="block text-[10px] text-amber-400 mt-0.5">
+                      Required for PT fee
+                    </span>
+                  )}
+                </Field>
+                <Field label="Discount (Rs)">
+                  <input
+                    type="number"
+                    min={0}
+                    value={renewForm.discount_amount}
+                    onChange={(e) =>
+                      setRenewForm({
+                        ...renewForm,
+                        discount_amount: e.target.value,
+                      })
+                    }
+                    className={inputCls}
+                  />
+                </Field>
+                <Field label="Payment Method">
+                  <select
+                    value={renewForm.payment_method}
+                    onChange={(e) =>
+                      setRenewForm({
+                        ...renewForm,
+                        payment_method: e.target.value,
+                      })
+                    }
+                    className={inputCls}
+                  >
+                    {PAYMENT_METHODS.map((pm) => (
+                      <option key={pm.value} value={pm.value}>
+                        {pm.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t text-xs">
+                <span>
+                  Grand Total:{" "}
+                  <strong className="text-emerald-500">
+                    {formatCurrency(renewPreview.total)}
+                  </strong>
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground">Paid Now:</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={renewPreview.total}
+                    value={renewForm.paid_amount}
+                    onChange={(e) =>
+                      setRenewForm({ ...renewForm, paid_amount: e.target.value })
+                    }
+                    placeholder={`Full (${renewPreview.total})`}
+                    className="w-28 p-1.5 text-xs border rounded-md bg-background"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRenewing(null)}
+                className="px-4 py-2 text-xs font-medium border rounded-lg hover:bg-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+              >
+                {saving ? "Processing..." : "Confirm & Generate Invoice"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* OWNER EXPIRY DECISION MODAL */}
+      {deciding && (
+        <Modal
+          title={
+            deciding.decision === "marked_inactive"
+              ? `Mark Inactive — ${deciding.member.full_name}`
+              : `Keep Active — ${deciding.member.full_name}`
+          }
+          subtitle="Owner decision is saved to audit logs and member history."
+          onClose={() => setDeciding(null)}
+        >
+          <div className="space-y-3">
+            {formError && <ErrorBox text={formError} />}
+            <Field label="Optional Note">
+              <textarea
+                rows={3}
+                value={decisionNote}
+                onChange={(e) => setDecisionNote(e.target.value)}
+                placeholder="e.g. Member promised to pay on Friday"
+                className={inputCls}
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeciding(null)}
+                className="px-4 py-2 text-xs border rounded-lg hover:bg-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleDecisionSubmit}
+                className={`px-4 py-2 text-xs font-semibold rounded-lg text-white ${
+                  deciding.decision === "marked_inactive"
+                    ? "bg-rose-600 hover:bg-rose-500"
+                    : "bg-blue-600 hover:bg-blue-500"
+                }`}
+              >
+                {saving
+                  ? "Saving..."
+                  : deciding.decision === "marked_inactive"
+                  ? "Confirm Mark Inactive"
+                  : "Confirm Keep Active"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {/* EDIT GYM SETTINGS MODAL */}
       {editingGym && (
@@ -1461,26 +2036,45 @@ export function DashboardOverview({
       {/* Compact Auto-Dismissing Toast */}
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 rounded-lg border px-3 py-2 shadow-lg flex items-center gap-2 text-xs font-medium ${
+          className={`fixed bottom-4 right-4 z-50 max-w-xs rounded-lg border px-3 py-2 shadow-lg space-y-1.5 ${
             toast.tone === "error"
               ? "bg-red-950/95 border-red-500/50 text-red-100"
               : "bg-card border-green-500/40 text-foreground"
           }`}
         >
-          <CheckCircle2
-            className={`h-3.5 w-3.5 shrink-0 ${
-              toast.tone === "error" ? "text-red-400" : "text-green-500"
-            }`}
-          />
-          <span>{toast.text}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            className="opacity-60 hover:opacity-100 ml-1"
-            aria-label="Close"
-          >
-            <X className="h-3 w-3" />
-          </button>
+          <div className="flex items-start justify-between gap-2 text-xs font-medium">
+            <div className="flex items-start gap-1.5">
+              <CheckCircle2
+                className={`h-3.5 w-3.5 shrink-0 mt-0.5 ${
+                  toast.tone === "error" ? "text-red-400" : "text-green-500"
+                }`}
+              />
+              <span>{toast.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="opacity-60 hover:opacity-100 mt-0.5"
+              aria-label="Close"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+          {toast.waAction && (
+            <div className="flex justify-end">
+              <WhatsAppAction
+                memberId={toast.waAction.memberId}
+                phone={toast.waAction.phone}
+                notificationType={toast.waAction.type}
+                dedupeKey={toast.waAction.dedupeKey}
+                message={toast.waAction.message}
+                label={toast.waAction.label}
+                relatedInvoiceId={toast.waAction.invoiceId}
+                relatedPaymentId={toast.waAction.paymentId}
+                onLogged={handleNotificationLogged}
+              />
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -1538,10 +2132,12 @@ function ErrorBox({ text }: { text: string }) {
 
 function Modal({
   title,
+  subtitle,
   onClose,
   children,
 }: {
   title: string;
+  subtitle?: string;
   onClose: () => void;
   children: React.ReactNode;
 }) {
@@ -1552,14 +2148,20 @@ function Modal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-xl border bg-card p-5 shadow-2xl space-y-4 my-auto max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-xl rounded-xl border bg-card p-5 shadow-2xl space-y-4 my-auto max-h-[90vh] overflow-y-auto"
       >
-        <div className="flex items-center justify-between gap-2 border-b pb-3">
-          <h2 className="font-bold text-base">{title}</h2>
+        <div className="flex items-start justify-between gap-2 border-b pb-3">
+          <div>
+            <h2 className="font-bold text-base">{title}</h2>
+            {subtitle && (
+              <p className="text-xs text-muted-foreground mt-0.5">{subtitle}</p>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
             className="p-1 rounded-md border hover:bg-muted text-muted-foreground"
+            aria-label="Close"
           >
             <X className="h-4 w-4" />
           </button>
