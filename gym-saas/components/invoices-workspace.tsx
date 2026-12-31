@@ -88,6 +88,22 @@ interface ToastState {
   };
 }
 
+type CategoryFilter = "all" | "regular" | "morning" | "evening";
+
+function hasMorningTraining(inv: InvoiceRecord): boolean {
+  return (inv.invoice_items || []).some(
+    (it) =>
+      (it.item_type === "pt_morning" || it.item_type === "class_morning") &&
+      Number(it.amount || 0) > 0
+  );
+}
+
+function hasEveningPt(inv: InvoiceRecord): boolean {
+  return (inv.invoice_items || []).some(
+    (it) => it.item_type === "pt_evening" && Number(it.amount || 0) > 0
+  );
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -349,6 +365,7 @@ export function InvoicesWorkspace({
   const [statusFilter, setStatusFilter] = useState<
     "all" | "paid" | "partial" | "unpaid" | "void"
   >("all");
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const [monthFilter, setMonthFilter] = useState(todayStr.slice(0, 7));
   const [allTime, setAllTime] = useState(false);
 
@@ -546,6 +563,7 @@ export function InvoicesWorkspace({
     const q = searchQuery.trim().toLowerCase();
     const rq = q.startsWith("#") ? q.slice(1) : q;
     return invoices.filter((inv) => {
+      if (!isOwner && inv.status === "void") return false;
       if (statusFilter !== "all" && inv.status !== statusFilter) return false;
       if (!allTime && monthFilter) {
         const bDate = toDateStr(inv.billing_date, "");
@@ -567,7 +585,63 @@ export function InvoicesWorkspace({
         (regStr && (regStr === rq || regStr.includes(rq)))
       );
     });
-  }, [invoices, statusFilter, allTime, monthFilter, searchQuery]);
+  }, [invoices, isOwner, statusFilter, allTime, monthFilter, searchQuery]);
+
+  const categoryGroups = useMemo(() => {
+    const regular: InvoiceRecord[] = [];
+    const morning: InvoiceRecord[] = [];
+    const evening: InvoiceRecord[] = [];
+
+    let regularTotal = 0;
+    let morningPtTotal = 0;
+    let morningClassTotal = 0;
+    let eveningPtTotal = 0;
+
+    for (const inv of filteredInvoices) {
+      const isMorning = hasMorningTraining(inv);
+      const isEvening = hasEveningPt(inv);
+      const isNotVoid = inv.status !== "void";
+
+      if (isMorning) {
+        morning.push(inv);
+        if (isNotVoid) {
+          for (const it of inv.invoice_items || []) {
+            const amt = Number(it.amount || 0);
+            if (it.item_type === "pt_morning") morningPtTotal += amt;
+            if (it.item_type === "class_morning") morningClassTotal += amt;
+          }
+        }
+      }
+
+      if (isEvening) {
+        evening.push(inv);
+        if (isNotVoid) {
+          for (const it of inv.invoice_items || []) {
+            const amt = Number(it.amount || 0);
+            if (it.item_type === "pt_evening") eveningPtTotal += amt;
+          }
+        }
+      }
+
+      if (!isMorning && !isEvening) {
+        regular.push(inv);
+        if (isNotVoid) {
+          regularTotal += Number(inv.total_amount || 0);
+        }
+      }
+    }
+
+    return {
+      regular,
+      morning,
+      evening,
+      regularTotal,
+      morningPtTotal,
+      morningClassTotal,
+      morningTotal: morningPtTotal + morningClassTotal,
+      eveningPtTotal,
+    };
+  }, [filteredInvoices]);
 
   const summary = useMemo(() => {
     const completedRevenue = payments
@@ -1232,6 +1306,298 @@ export function InvoicesWorkspace({
     return "bg-red-500/15 text-red-700 dark:text-red-400 border-red-500/35";
   };
 
+  const statusOptions: ReadonlyArray<"all" | "paid" | "partial" | "unpaid" | "void"> =
+    isOwner
+      ? ["all", "paid", "partial", "unpaid", "void"]
+      : ["all", "paid", "partial", "unpaid"];
+
+  const renderInvoiceSection = ({
+    sectionKey,
+    title,
+    subtitle,
+    borderClass,
+    headerClass,
+    dotClass,
+    rows,
+    ownerSummary,
+    emptyText,
+  }: {
+    sectionKey: "regular" | "morning" | "evening";
+    title: string;
+    subtitle: string;
+    borderClass: string;
+    headerClass: string;
+    dotClass: string;
+    rows: InvoiceRecord[];
+    ownerSummary?: React.ReactNode;
+    emptyText: string;
+  }) => (
+    <div
+      key={sectionKey}
+      className={`rounded-xl border bg-card/70 overflow-hidden ${borderClass}`}
+    >
+      <div
+        className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 ${headerClass}`}
+      >
+        <div>
+          <h2 className="font-bold text-sm flex items-center gap-2">
+            <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+            {title}
+            {isOwner && (
+              <span className="text-xs font-medium text-muted-foreground">
+                ({rows.length})
+              </span>
+            )}
+          </h2>
+          <p className="text-[11px] text-muted-foreground mt-0.5">{subtitle}</p>
+        </div>
+        {isOwner && ownerSummary && (
+          <div className="text-xs font-semibold">{ownerSummary}</div>
+        )}
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm text-left">
+          <thead className="border-b bg-muted/30 text-xs uppercase text-muted-foreground">
+            <tr>
+              <th className="p-3">Invoice</th>
+              <th className="p-3">Member</th>
+              <th className="p-3">Line Items</th>
+              <th className="p-3">Total / Paid</th>
+              <th className="p-3">Status</th>
+              <th className="p-3">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length > 0 ? (
+              rows.map((inv) => {
+                const balance =
+                  inv.status === "void"
+                    ? 0
+                    : Math.max(0, inv.total_amount - inv.paid_amount);
+                const mem = inv.members;
+                const invPayments = paymentsByInvoice.get(inv.id) || [];
+                const latestCompletedPay = invPayments.find(
+                  (p) => (p.status || "completed") === "completed"
+                );
+                const confirmKey = inv.member_id
+                  ? buildNotificationDedupeKey(
+                      inv.member_id,
+                      "payment_confirmation",
+                      String(latestCompletedPay?.id || inv.invoice_no)
+                    )
+                  : "";
+                const hasBothShifts =
+                  hasMorningTraining(inv) && hasEveningPt(inv);
+
+                return (
+                  <tr
+                    key={`${sectionKey}-${inv.id}`}
+                    className={`border-b align-top transition-colors ${
+                      inv.status === "void"
+                        ? "bg-muted/20 opacity-75"
+                        : "hover:bg-muted/20"
+                    }`}
+                  >
+                    <td className="p-3">
+                      <div className="font-mono text-xs font-bold text-emerald-500">
+                        {inv.invoice_no}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {formatDateDMY(inv.billing_date, "—")}
+                      </div>
+                      {hasBothShifts && (
+                        <div className="text-[10px] text-amber-400 font-medium mt-0.5">
+                          Morning & Evening
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3">
+                      {inv.member_id ? (
+                        <Link
+                          href={`/protected/members/${inv.member_id}`}
+                          className="font-semibold hover:underline"
+                        >
+                          {mem?.reg_no ? `#${mem.reg_no} ` : ""}
+                          {mem?.full_name || "Member"}
+                        </Link>
+                      ) : (
+                        <span className="font-semibold">
+                          {mem?.full_name || "Member"}
+                        </span>
+                      )}
+                      <div className="text-[11px] text-muted-foreground">
+                        {mem?.phone || "No phone"}
+                      </div>
+                      {isOwner && inv.void_reason && (
+                        <div className="text-[10px] text-rose-400 mt-1">
+                          Void: {inv.void_reason}
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3 text-xs space-y-1">
+                      {(inv.invoice_items || []).map((it, idx) => {
+                        const isMorningHighlight =
+                          sectionKey === "morning" &&
+                          (it.item_type === "pt_morning" ||
+                            it.item_type === "class_morning");
+                        const isEveningHighlight =
+                          sectionKey === "evening" &&
+                          it.item_type === "pt_evening";
+
+                        return (
+                          <div
+                            key={it.id || idx}
+                            className="flex justify-between gap-3 max-w-xs"
+                          >
+                            <span
+                              className={`truncate ${
+                                isMorningHighlight
+                                  ? "text-cyan-700 dark:text-cyan-400 font-semibold"
+                                  : isEveningHighlight
+                                  ? "text-indigo-700 dark:text-indigo-400 font-semibold"
+                                  : "text-muted-foreground"
+                              }`}
+                            >
+                              {it.description}
+                            </span>
+                            <span
+                              className={`font-mono shrink-0 ${
+                                isMorningHighlight
+                                  ? "text-cyan-700 dark:text-cyan-400 font-semibold"
+                                  : isEveningHighlight
+                                  ? "text-indigo-700 dark:text-indigo-400 font-semibold"
+                                  : ""
+                              }`}
+                            >
+                              {formatCurrency(it.amount)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      {inv.discount_amount > 0 && (
+                        <div className="text-[11px] text-amber-400">
+                          Discount: -{formatCurrency(inv.discount_amount)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3 text-xs">
+                      <div className="font-bold">
+                        {formatCurrency(inv.total_amount)}
+                      </div>
+                      <div className="text-green-700 dark:text-green-400">
+                        Paid: {formatCurrency(inv.paid_amount)}
+                      </div>
+                      {balance > 0 && (
+                        <div className="text-amber-400 font-semibold">
+                          Due: {formatCurrency(balance)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="p-3">
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold border uppercase ${statusBadge(
+                          inv.status
+                        )}`}
+                      >
+                        {inv.status}
+                      </span>
+                    </td>
+                    <td className="p-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setViewing(inv)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border hover:bg-muted"
+                        >
+                          <Printer className="h-3 w-3" />
+                          Receipt
+                        </button>
+
+                        {inv.status !== "void" && balance > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openPayModal(inv)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 hover:bg-emerald-500/25"
+                          >
+                            <CreditCard className="h-3 w-3" />
+                            Pay
+                          </button>
+                        )}
+
+                        {inv.status !== "void" &&
+                          inv.paid_amount > 0 &&
+                          inv.member_id &&
+                          mem?.phone && (
+                            <WhatsAppAction
+                              memberId={inv.member_id}
+                              phone={mem.phone}
+                              notificationType="payment_confirmation"
+                              dedupeKey={confirmKey}
+                              label="Confirm"
+                              existingNotification={notifByKey.get(confirmKey)}
+                              relatedInvoiceId={inv.id}
+                              relatedPaymentId={latestCompletedPay?.id || null}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border border-green-500/35 bg-green-500/10 text-green-700 dark:text-green-400 hover:bg-green-500/20 disabled:opacity-60"
+                              message={buildPaymentConfirmationMessage({
+                                gymName,
+                                memberName: mem.full_name || "Member",
+                              })}
+                              onLogged={(n) =>
+                                setNotifications((prev) => [
+                                  n,
+                                  ...prev.filter((x) => x.id !== n.id),
+                                ])
+                              }
+                            />
+                          )}
+
+                        {isOwner && inv.status !== "void" && (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(inv)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-500/30 text-blue-400 hover:bg-blue-500/10"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            Edit
+                          </button>
+                        )}
+
+                        {isOwner && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFormError("");
+                              setDeleteReason("");
+                              setDeleting(inv);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-rose-500/30 text-rose-400 hover:bg-rose-500/10"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            ) : (
+              <tr>
+                <td
+                  colSpan={6}
+                  className="p-6 text-center text-xs text-muted-foreground"
+                >
+                  {emptyText}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -1245,7 +1611,7 @@ export function InvoicesWorkspace({
             One combined invoice per billing event.{" "}
             {isOwner
               ? "As Owner, you can edit or delete invoices with full audit history."
-              : "Staff can create invoices and collect payments (Edit/Delete restricted to Owner)."}
+              : "Staff can create invoices and collect payments."}
           </p>
         </div>
         <button
@@ -1258,312 +1624,207 @@ export function InvoicesWorkspace({
         </button>
       </div>
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="rounded-xl border bg-card/70 p-3.5">
-          <div className="text-[11px] uppercase font-semibold text-muted-foreground">
-            Invoices Shown
+      {/* Owner-Only KPI Strip */}
+      {isOwner && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="rounded-xl border bg-card/70 p-3.5">
+            <div className="text-[11px] uppercase font-semibold text-muted-foreground">
+              Invoices Shown
+            </div>
+            <div className="text-2xl font-bold mt-1">{summary.count}</div>
           </div>
-          <div className="text-2xl font-bold mt-1">{summary.count}</div>
+          <div className="rounded-xl border border-green-500/35 bg-green-500/5 p-3.5">
+            <div className="text-[11px] uppercase font-semibold text-green-700 dark:text-green-400">
+              Received Payments
+            </div>
+            <div className="text-xl font-bold mt-1 text-green-700 dark:text-green-400">
+              {formatCurrency(summary.completedRevenue)}
+            </div>
+            <div className="text-[10px] text-muted-foreground">
+              Completed only, counted once
+            </div>
+          </div>
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5">
+            <div className="text-[11px] uppercase font-semibold text-amber-400">
+              Pending Balance
+            </div>
+            <div className="text-xl font-bold mt-1 text-amber-400">
+              {formatCurrency(summary.pendingBalance)}
+            </div>
+          </div>
+          <div className="rounded-xl border bg-card/70 p-3.5">
+            <div className="text-[11px] uppercase font-semibold text-muted-foreground">
+              Voided
+            </div>
+            <div className="text-2xl font-bold mt-1">{summary.voidedCount}</div>
+          </div>
         </div>
-        <div className="rounded-xl border border-green-500/35 bg-green-500/5 p-3.5">
-          <div className="text-[11px] uppercase font-semibold text-green-700 dark:text-green-400">
-            Received Payments
-          </div>
-          <div className="text-xl font-bold mt-1 text-green-700 dark:text-green-400">
-            {formatCurrency(summary.completedRevenue)}
-          </div>
-          <div className="text-[10px] text-muted-foreground">
-            Completed only, counted once
-          </div>
-        </div>
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5">
-          <div className="text-[11px] uppercase font-semibold text-amber-400">
-            Pending Balance
-          </div>
-          <div className="text-xl font-bold mt-1 text-amber-400">
-            {formatCurrency(summary.pendingBalance)}
-          </div>
-        </div>
-        <div className="rounded-xl border bg-card/70 p-3.5">
-          <div className="text-[11px] uppercase font-semibold text-muted-foreground">
-            Voided
-          </div>
-          <div className="text-2xl font-bold mt-1">{summary.voidedCount}</div>
-        </div>
-      </div>
+      )}
 
-      {/* Filters */}
-      <div className="rounded-xl border bg-card/70 p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          {(["all", "paid", "partial", "unpaid", "void"] as const).map((st) => (
+      {/* Filters & Category Tabs */}
+      <div className="rounded-xl border bg-card/70 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {statusOptions.map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`px-2.5 py-1.5 rounded-lg border font-medium capitalize transition-colors ${
+                  statusFilter === st
+                    ? "bg-emerald-500 text-zinc-950 border-emerald-500 font-semibold"
+                    : "bg-background hover:bg-muted text-muted-foreground"
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+
+            <span className="mx-1 text-muted-foreground">|</span>
+            <input
+              type="month"
+              value={monthFilter}
+              disabled={allTime}
+              onChange={(e) => setMonthFilter(e.target.value)}
+              className="px-2.5 py-1.5 text-xs border rounded-lg bg-background disabled:opacity-50"
+            />
             <button
-              key={st}
               type="button"
-              onClick={() => setStatusFilter(st)}
-              className={`px-2.5 py-1.5 rounded-lg border font-medium capitalize transition-colors ${
-                statusFilter === st
-                  ? "bg-emerald-500 text-zinc-950 border-emerald-500 font-semibold"
+              onClick={() => setAllTime((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border font-medium ${
+                allTime
+                  ? "bg-blue-500 text-white border-blue-500"
                   : "bg-background hover:bg-muted text-muted-foreground"
               }`}
             >
-              {st}
+              All Time
             </button>
-          ))}
+            {refreshing && (
+              <span className="text-muted-foreground ml-1">Syncing...</span>
+            )}
+          </div>
 
-          <span className="mx-1 text-muted-foreground">|</span>
-          <input
-            type="month"
-            value={monthFilter}
-            disabled={allTime}
-            onChange={(e) => setMonthFilter(e.target.value)}
-            className="px-2.5 py-1.5 text-xs border rounded-lg bg-background disabled:opacity-50"
-          />
-          <button
-            type="button"
-            onClick={() => setAllTime((v) => !v)}
-            className={`px-2.5 py-1.5 rounded-lg border font-medium ${
-              allTime
-                ? "bg-blue-500 text-white border-blue-500"
-                : "bg-background hover:bg-muted text-muted-foreground"
-            }`}
-          >
-            All Time
-          </button>
-          {refreshing && (
-            <span className="text-muted-foreground ml-1">Syncing...</span>
-          )}
+          <div className="relative w-full sm:w-64">
+            <Search className="h-4 w-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="INV-, Reg #, name, item..."
+              className="w-full pl-9 pr-8 py-1.5 text-xs border rounded-lg bg-background focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="relative w-full sm:w-64">
-          <Search className="h-4 w-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="INV-, Reg #, name, item..."
-            className="w-full pl-9 pr-8 py-1.5 text-xs border rounded-lg bg-background focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
-          />
-          {searchQuery && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-border/60 text-xs">
+          {[
+            {
+              id: "all" as const,
+              label: "All Categories",
+              count: filteredInvoices.length,
+              activeClass: "bg-emerald-500 text-zinc-950 border-emerald-500",
+            },
+            {
+              id: "regular" as const,
+              label: "Gym & Registration",
+              count: categoryGroups.regular.length,
+              activeClass: "bg-zinc-700 text-white border-zinc-700 dark:bg-zinc-200 dark:text-zinc-950 dark:border-zinc-200",
+            },
+            {
+              id: "morning" as const,
+              label: "Morning PT + Class",
+              count: categoryGroups.morning.length,
+              activeClass: "bg-cyan-600 text-white border-cyan-600",
+            },
+            {
+              id: "evening" as const,
+              label: "Evening PT",
+              count: categoryGroups.evening.length,
+              activeClass: "bg-indigo-600 text-white border-indigo-600",
+            },
+          ].map((cat) => (
             <button
+              key={cat.id}
               type="button"
-              onClick={() => setSearchQuery("")}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              onClick={() => setCategoryFilter(cat.id)}
+              className={`px-3 py-1.5 rounded-lg border font-medium transition-colors ${
+                categoryFilter === cat.id
+                  ? `${cat.activeClass} font-semibold`
+                  : "bg-background hover:bg-muted text-muted-foreground"
+              }`}
             >
-              <X className="h-3.5 w-3.5" />
+              {cat.label}
+              {isOwner ? ` (${cat.count})` : ""}
             </button>
-          )}
+          ))}
         </div>
       </div>
 
-      {/* Invoices Table */}
-      <div className="rounded-xl border bg-card/70 overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left">
-            <thead className="border-b bg-muted/30 text-xs uppercase text-muted-foreground">
-              <tr>
-                <th className="p-3">Invoice</th>
-                <th className="p-3">Member</th>
-                <th className="p-3">Line Items</th>
-                <th className="p-3">Total / Paid</th>
-                <th className="p-3">Status</th>
-                <th className="p-3">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredInvoices.length > 0 ? (
-                filteredInvoices.map((inv) => {
-                  const balance =
-                    inv.status === "void"
-                      ? 0
-                      : Math.max(0, inv.total_amount - inv.paid_amount);
-                  const mem = inv.members;
-                  const invPayments = paymentsByInvoice.get(inv.id) || [];
-                  const latestCompletedPay = invPayments.find(
-                    (p) => (p.status || "completed") === "completed"
-                  );
-                  const confirmKey = inv.member_id
-                    ? buildNotificationDedupeKey(
-                        inv.member_id,
-                        "payment_confirmation",
-                        String(latestCompletedPay?.id || inv.invoice_no)
-                      )
-                    : "";
+      {/* Categorized Invoice Sections */}
+      <div className="space-y-5">
+        {(categoryFilter === "all" || categoryFilter === "regular") &&
+          renderInvoiceSection({
+            sectionKey: "regular",
+            title: "Gym & Registration Invoices",
+            subtitle:
+              "Standard gym membership, registration, and other non-training invoices.",
+            borderClass: "",
+            headerClass: "bg-muted/25",
+            dotClass: "bg-emerald-500",
+            rows: categoryGroups.regular,
+            ownerSummary: (
+              <span className="text-emerald-500">
+                Total: {formatCurrency(categoryGroups.regularTotal)}
+              </span>
+            ),
+            emptyText: "No Gym & Registration invoices match this filter.",
+          })}
 
-                  return (
-                    <tr
-                      key={inv.id}
-                      className={`border-b align-top transition-colors ${
-                        inv.status === "void"
-                          ? "bg-muted/20 opacity-75"
-                          : "hover:bg-muted/20"
-                      }`}
-                    >
-                      <td className="p-3">
-                        <div className="font-mono text-xs font-bold text-emerald-500">
-                          {inv.invoice_no}
-                        </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {formatDateDMY(inv.billing_date, "—")}
-                        </div>
-                      </td>
-                      <td className="p-3">
-                        {inv.member_id ? (
-                          <Link
-                            href={`/protected/members/${inv.member_id}`}
-                            className="font-semibold hover:underline"
-                          >
-                            {mem?.reg_no ? `#${mem.reg_no} ` : ""}
-                            {mem?.full_name || "Member"}
-                          </Link>
-                        ) : (
-                          <span className="font-semibold">
-                            {mem?.full_name || "Member"}
-                          </span>
-                        )}
-                        <div className="text-[11px] text-muted-foreground">
-                          {mem?.phone || "No phone"}
-                        </div>
-                        {inv.void_reason && (
-                          <div className="text-[10px] text-rose-400 mt-1">
-                            Void: {inv.void_reason}
-                          </div>
-                        )}
-                      </td>
-                      <td className="p-3 text-xs space-y-1">
-                        {(inv.invoice_items || []).map((it, idx) => (
-                          <div
-                            key={it.id || idx}
-                            className="flex justify-between gap-3 max-w-xs"
-                          >
-                            <span className="text-muted-foreground truncate">
-                              {it.description}
-                            </span>
-                            <span className="font-mono shrink-0">
-                              {formatCurrency(it.amount)}
-                            </span>
-                          </div>
-                        ))}
-                        {inv.discount_amount > 0 && (
-                          <div className="text-[11px] text-amber-400">
-                            Discount: -{formatCurrency(inv.discount_amount)}
-                          </div>
-                        )}
-                      </td>
-                      <td className="p-3 text-xs">
-                        <div className="font-bold">
-                          {formatCurrency(inv.total_amount)}
-                        </div>
-                        <div className="text-green-700 dark:text-green-400">
-                          Paid: {formatCurrency(inv.paid_amount)}
-                        </div>
-                        {balance > 0 && (
-                          <div className="text-amber-400 font-semibold">
-                            Due: {formatCurrency(balance)}
-                          </div>
-                        )}
-                      </td>
-                      <td className="p-3">
-                        <span
-                          className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold border uppercase ${statusBadge(
-                            inv.status
-                          )}`}
-                        >
-                          {inv.status}
-                        </span>
-                      </td>
-                      <td className="p-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setViewing(inv)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border hover:bg-muted"
-                          >
-                            <Printer className="h-3 w-3" />
-                            Receipt
-                          </button>
+        {(categoryFilter === "all" || categoryFilter === "morning") &&
+          renderInvoiceSection({
+            sectionKey: "morning",
+            title: "Morning Personal Training + Morning Class Invoices",
+            subtitle:
+              "Invoices containing Morning PT or Morning Group Class fees.",
+            borderClass: "border-cyan-500/35",
+            headerClass: "bg-cyan-500/10",
+            dotClass: "bg-cyan-500",
+            rows: categoryGroups.morning,
+            ownerSummary: (
+              <span className="text-cyan-700 dark:text-cyan-400">
+                PT: {formatCurrency(categoryGroups.morningPtTotal)} • Class:{" "}
+                {formatCurrency(categoryGroups.morningClassTotal)} • Total:{" "}
+                {formatCurrency(categoryGroups.morningTotal)}
+              </span>
+            ),
+            emptyText: "No Morning PT or Morning Class invoices match this filter.",
+          })}
 
-                          {inv.status !== "void" && balance > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => openPayModal(inv)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 hover:bg-emerald-500/25"
-                            >
-                              <CreditCard className="h-3 w-3" />
-                              Pay
-                            </button>
-                          )}
-
-                          {inv.status !== "void" &&
-                            inv.paid_amount > 0 &&
-                            inv.member_id &&
-                            mem?.phone && (
-                              <WhatsAppAction
-                                memberId={inv.member_id}
-                                phone={mem.phone}
-                                notificationType="payment_confirmation"
-                                dedupeKey={confirmKey}
-                                label="Confirm"
-                                existingNotification={notifByKey.get(confirmKey)}
-                                relatedInvoiceId={inv.id}
-                                relatedPaymentId={latestCompletedPay?.id || null}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border border-green-500/35 bg-green-500/10 text-green-700 dark:text-green-400 hover:bg-green-500/20 disabled:opacity-60"
-                                message={buildPaymentConfirmationMessage({
-                                  gymName,
-                                  memberName: mem.full_name || "Member",
-                                })}
-                                onLogged={(n) =>
-                                  setNotifications((prev) => [
-                                    n,
-                                    ...prev.filter((x) => x.id !== n.id),
-                                  ])
-                                }
-                              />
-                            )}
-
-                          {isOwner && inv.status !== "void" && (
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(inv)}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-500/30 text-blue-400 hover:bg-blue-500/10"
-                            >
-                              <Edit3 className="h-3 w-3" />
-                              Edit
-                            </button>
-                          )}
-
-                          {isOwner && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setFormError("");
-                                setDeleteReason("");
-                                setDeleting(inv);
-                              }}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-rose-500/30 text-rose-400 hover:bg-rose-500/10"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              Delete
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              ) : (
-                <tr>
-                  <td
-                    colSpan={6}
-                    className="p-10 text-center text-sm text-muted-foreground"
-                  >
-                    No invoices match this filter.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+        {(categoryFilter === "all" || categoryFilter === "evening") &&
+          renderInvoiceSection({
+            sectionKey: "evening",
+            title: "Evening Personal Training Invoices",
+            subtitle: "Invoices containing Evening PT fees.",
+            borderClass: "border-indigo-500/35",
+            headerClass: "bg-indigo-500/10",
+            dotClass: "bg-indigo-500",
+            rows: categoryGroups.evening,
+            ownerSummary: (
+              <span className="text-indigo-700 dark:text-indigo-400">
+                Evening PT Total: {formatCurrency(categoryGroups.eveningPtTotal)}
+              </span>
+            ),
+            emptyText: "No Evening PT invoices match this filter.",
+          })}
       </div>
 
       {/* Owner-Only Audit Trail */}
