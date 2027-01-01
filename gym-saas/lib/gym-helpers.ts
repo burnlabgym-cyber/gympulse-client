@@ -92,6 +92,7 @@ export interface MemberRecord {
   trainer_shift: string | null;
   class_enrolled: boolean | null;
   due_amount: number | null;
+  written_off_due?: number | null;
   registration_fee?: number | null;
   grace_started_at?: string | null;
   grace_ends_at?: string | null;
@@ -123,6 +124,9 @@ export interface InvoiceRecord {
   discount_amount: number;
   total_amount: number;
   paid_amount: number;
+  written_off_amount?: number | null;
+  written_off_at?: string | null;
+  written_off_reason?: string | null;
   status: "unpaid" | "partial" | "paid" | "void";
   notes: string | null;
   voided_at: string | null;
@@ -234,6 +238,21 @@ export interface MemberLifecycle {
 
 export const WELCOME_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 export const GRACE_PERIOD_DAYS = 7;
+
+export function getInvoiceBalance(
+  inv: Pick<
+    InvoiceRecord,
+    "status" | "total_amount" | "paid_amount" | "written_off_amount"
+  >
+): number {
+  if (inv.status === "void") return 0;
+  return Math.max(
+    0,
+    Number(inv.total_amount || 0) -
+      Number(inv.paid_amount || 0) -
+      Number(inv.written_off_amount || 0)
+  );
+}
 
 export function getTodayPKT(): string {
   const now = new Date();
@@ -874,7 +893,10 @@ export function buildNotificationDedupeKey(
   return `${notificationType}:${memberId}:${scopeKey}`;
 }
 
-export function buildWaUrl(rawPhone: string | null | undefined, message: string): string {
+export function buildWaUrl(
+  rawPhone: string | null | undefined,
+  message: string
+): string {
   const digits = formatInternationalPhone(rawPhone || "");
   if (!digits) return "";
   return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
