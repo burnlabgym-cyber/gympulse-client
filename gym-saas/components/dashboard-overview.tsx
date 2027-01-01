@@ -147,6 +147,9 @@ export function DashboardOverview({
     decision: "kept_active" | "marked_inactive";
   } | null>(null);
   const [decisionNote, setDecisionNote] = useState("");
+  const [writingOff, setWritingOff] = useState<MemberRecord | null>(null);
+  const [writeOffReason, setWriteOffReason] = useState("Member left gym");
+  const [writeOffMarkInactive, setWriteOffMarkInactive] = useState(true);
 
   const [editingGym, setEditingGym] = useState(false);
   const [gymForm, setGymForm] = useState({
@@ -202,13 +205,16 @@ export function DashboardOverview({
   }, [toast]);
 
   useEffect(() => {
-    if (!viewingMember) return;
+    if (!viewingMember && !writingOff) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setViewingMember(null);
+      if (e.key === "Escape") {
+        setViewingMember(null);
+        setWritingOff(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [viewingMember]);
+  }, [viewingMember, writingOff]);
 
   const gymName = String(gymInfo.name || "Burn Lab Gym");
   const paymentAccounts = String(gymInfo.payment_accounts || "");
@@ -478,6 +484,55 @@ export function DashboardOverview({
               label: "Notify on WhatsApp",
             }
           : undefined,
+      });
+      router.refresh();
+    } catch {
+      setFormError("Network error. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleWriteOffSubmit = async () => {
+    if (!writingOff) return;
+    setSaving(true);
+    setFormError("");
+    try {
+      const res = await fetch("/api/gym", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "write_off_due",
+          member_id: writingOff.id,
+          mark_inactive: writeOffMarkInactive,
+          reason: writeOffReason.trim() || "Member left gym with unpaid dues",
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setFormError(data.error || "Could not write off due.");
+        return;
+      }
+      const updated = data.member as MemberRecord;
+      const amt = Number(data.written_off_amount || 0);
+      const updatedLife = getMemberLifecycle(updated, todayStr);
+      const updatedExp = toDateStr(updated.expiry_date, "");
+      const updatedDue = Number(updated.due_amount || 0);
+      const stillNeedsFollowUp =
+        !updatedLife.isInactive &&
+        (updatedLife.isExpired ||
+          updatedDue > 0 ||
+          (Boolean(updatedExp) && updatedLife.daysLeft <= 7));
+
+      setFollowUps((prev) =>
+        stillNeedsFollowUp
+          ? prev.map((x) => (x.id === updated.id ? updated : x))
+          : prev.filter((x) => x.id !== updated.id)
+      );
+      setWritingOff(null);
+      setToast({
+        tone: "success",
+        text: `Written off ${formatCurrency(amt)} for ${updated.full_name} (saved in History, not in profit).`,
       });
       router.refresh();
     } catch {
@@ -1272,6 +1327,7 @@ export function DashboardOverview({
                   const life = getMemberLifecycle(m, todayStr);
                   const expStr = toDateStr(m.expiry_date, "");
                   const dueAmt = Number(m.due_amount || 0);
+                  const woDueAmt = Number(m.written_off_due || 0);
                   const isDueSoon7 =
                     !life.isExpired &&
                     Boolean(expStr) &&
@@ -1366,13 +1422,27 @@ export function DashboardOverview({
                       </td>
                       <td className="p-3 text-xs">
                         {dueAmt > 0 ? (
-                          <span className="font-semibold text-amber-400">
-                            {formatCurrency(dueAmt)}
-                          </span>
+                          <div>
+                            <span className="font-semibold text-amber-400">
+                              {formatCurrency(dueAmt)}
+                            </span>
+                            {woDueAmt > 0 && (
+                              <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                                W/O: {formatCurrency(woDueAmt)}
+                              </div>
+                            )}
+                          </div>
                         ) : (
-                          <span className="text-green-700 dark:text-green-400 font-medium">
-                            Paid
-                          </span>
+                          <div>
+                            <span className="text-green-700 dark:text-green-400 font-medium">
+                              Paid
+                            </span>
+                            {woDueAmt > 0 && (
+                              <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                                W/O: {formatCurrency(woDueAmt)}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="p-3">
@@ -1455,6 +1525,23 @@ export function DashboardOverview({
                                 Make Inactive
                               </button>
                             )}
+
+                          {isOwner && dueAmt > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFormError("");
+                                setWriteOffReason("Member left gym");
+                                setWriteOffMarkInactive(true);
+                                setWritingOff(m);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border border-zinc-500/40 bg-zinc-500/10 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-500/20"
+                              title="Remove unpaid due from Dues & Profit — keep in History"
+                            >
+                              <UserX className="h-3 w-3" />
+                              Write Off Due
+                            </button>
+                          )}
 
                           <button
                             type="button"
@@ -1590,6 +1677,12 @@ export function DashboardOverview({
                       : "Paid (Rs. 0)"
                   }
                 />
+                {Number(viewingMember.written_off_due || 0) > 0 && (
+                  <DetailItem
+                    label="Written-Off Due (History)"
+                    value={formatCurrency(viewingMember.written_off_due)}
+                  />
+                )}
               </div>
 
               {(viewingMember.left_at || viewingMember.returned_at) && (
@@ -1906,6 +1999,58 @@ export function DashboardOverview({
                   : deciding.decision === "marked_inactive"
                   ? "Confirm Mark Inactive"
                   : "Confirm Keep Active"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* WRITE OFF DUE MODAL (OWNER ONLY) */}
+      {writingOff && (
+        <Modal
+          title={`Write Off Due — ${writingOff.full_name}`}
+          subtitle={`Pending due: ${formatCurrency(writingOff.due_amount)}`}
+          onClose={() => setWritingOff(null)}
+        >
+          <div className="space-y-3">
+            {formError && <ErrorBox text={formError} />}
+            <p className="text-xs text-muted-foreground">
+              Removes this unpaid due from <strong>Dues</strong> without
+              recording a payment—so it will <strong>NOT</strong> affect Revenue
+              or Net Profit. It stays permanently in this member&apos;s{" "}
+              <strong>History</strong>.
+            </p>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={writeOffMarkInactive}
+                onChange={(e) => setWriteOffMarkInactive(e.target.checked)}
+              />
+              Also mark member Inactive (left gym)
+            </label>
+            <Field label="Reason (saved in Member History & Audit Log)">
+              <input
+                value={writeOffReason}
+                onChange={(e) => setWriteOffReason(e.target.value)}
+                placeholder="e.g. Member left gym without paying"
+                className={inputCls}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setWritingOff(null)}
+                className="px-4 py-2 text-xs border rounded-lg hover:bg-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleWriteOffSubmit}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-zinc-700 text-white hover:bg-zinc-600 disabled:opacity-60"
+              >
+                {saving ? "Processing..." : "Confirm Write Off"}
               </button>
             </div>
           </div>
