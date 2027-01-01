@@ -14,6 +14,7 @@ import {
   formatCurrency,
   formatDateDMY,
   formatMonthMY,
+  getInvoiceBalance,
   lastDayOfMonth,
   pad2,
   toDateStr,
@@ -266,13 +267,15 @@ export function ReportsWorkspace({
     const combinedNet = totalCompleted - totalExpenses;
 
     let unpaidInvoicesBalance = 0;
+    let writtenOffInPeriod = 0;
     let voidedInvoicesCount = 0;
     for (const inv of periodInvoices) {
       if (inv.status === "void") {
         voidedInvoicesCount += 1;
         continue;
       }
-      unpaidInvoicesBalance += Math.max(0, inv.total_amount - inv.paid_amount);
+      writtenOffInPeriod += Number(inv.written_off_amount || 0);
+      unpaidInvoicesBalance += getInvoiceBalance(inv);
     }
 
     const expByCat: Record<string, number> = {};
@@ -298,6 +301,7 @@ export function ReportsWorkspace({
       gymNetProfit,
       combinedNet,
       unpaidInvoicesBalance,
+      writtenOffInPeriod,
       voidedInvoicesCount,
       methodTotals: Object.entries(methodMap).sort((a, b) => b[1] - a[1]),
       expByCat: Object.entries(expByCat).sort((a, b) => b[1] - a[1]),
@@ -356,6 +360,7 @@ export function ReportsWorkspace({
       ["Combined Net — All Payments minus Expenses (Rs)", calc.combinedNet.toFixed(2)],
       ["Reversed / Voided Payments Excluded (Rs)", calc.reversedTotal.toFixed(2)],
       ["Unpaid Invoice Balances in Period (Rs)", calc.unpaidInvoicesBalance.toFixed(2)],
+      ["Written-Off Dues Excluded in Period (Rs)", calc.writtenOffInPeriod.toFixed(2)],
       ["Total Member Dues Overall (Rs)", totalMemberDues.toFixed(2)],
     ];
     const csv = rows.map((r) => r.map(escapeCsv).join(",")).join("\n");
@@ -676,6 +681,12 @@ export function ReportsWorkspace({
             </span>
           </div>
           <div className="flex justify-between">
+            <span className="text-muted-foreground">Written-off dues ({label})</span>
+            <span className="font-semibold text-zinc-500 dark:text-zinc-400">
+              {formatCurrency(calc.writtenOffInPeriod)}
+            </span>
+          </div>
+          <div className="flex justify-between">
             <span className="text-muted-foreground">Total member dues (overall)</span>
             <span className="font-semibold">{formatCurrency(totalMemberDues)}</span>
           </div>
@@ -690,7 +701,7 @@ export function ReportsWorkspace({
             </span>
           </div>
           <p className="text-[11px] text-muted-foreground pt-1 border-t">
-            Unpaid balances, voided transactions, and expiry-date edits are never counted as received revenue.
+            Unpaid balances, written-off dues, voided transactions, and expiry-date edits are excluded from received revenue and net profit.
           </p>
         </div>
       </div>
