@@ -63,7 +63,7 @@ export default async function ReportsPage() {
       const { data, error } = await supabase
         .from("invoices")
         .select(
-          "id, gym_id, member_id, membership_id, invoice_no, billing_date, subtotal, discount_amount, total_amount, paid_amount, status, notes, voided_at, void_reason, created_at, invoice_items(id, invoice_id, item_type, description, amount)"
+          "id, gym_id, member_id, membership_id, invoice_no, billing_date, subtotal, discount_amount, total_amount, paid_amount, written_off_amount, written_off_at, written_off_reason, status, notes, voided_at, void_reason, created_at, invoice_items(id, invoice_id, item_type, description, amount)"
         )
         .eq("gym_id", ctx.gym!.id)
         .order("billing_date", { ascending: false })
@@ -76,6 +76,9 @@ export default async function ReportsPage() {
           discount_amount: Number(row.discount_amount || 0),
           total_amount: Number(row.total_amount || 0),
           paid_amount: Number(row.paid_amount || 0),
+          written_off_amount: Number(row.written_off_amount || 0),
+          written_off_at: row.written_off_at || null,
+          written_off_reason: row.written_off_reason || null,
           invoice_items: ((row.invoice_items as InvoiceItemRecord[]) || []).map(
             (it) => ({ ...it, amount: Number(it.amount || 0) })
           ),
