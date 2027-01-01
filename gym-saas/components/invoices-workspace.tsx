@@ -15,6 +15,7 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  UserX,
   X,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
@@ -26,6 +27,7 @@ import {
   formatCurrency,
   formatDateDMY,
   formatDateTimePKT,
+  getInvoiceBalance,
   parseOptionalAmount,
   PAYMENT_METHODS,
   toDateStr,
@@ -246,7 +248,11 @@ function buildItemsFromFeeForm(form: FeeFormState): {
     };
   }
 
-  if (pt.value > 0 && form.pt_shift !== "morning" && form.pt_shift !== "evening") {
+  if (
+    pt.value > 0 &&
+    form.pt_shift !== "morning" &&
+    form.pt_shift !== "evening"
+  ) {
     return {
       items: [],
       error: "Please choose Morning or Evening shift for Personal Training.",
@@ -363,7 +369,7 @@ export function InvoicesWorkspace({
 
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<
-    "all" | "paid" | "partial" | "unpaid" | "void"
+    "all" | "paid" | "partial" | "unpaid" | "written_off" | "void"
   >("all");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const [monthFilter, setMonthFilter] = useState(todayStr.slice(0, 7));
@@ -373,6 +379,7 @@ export function InvoicesWorkspace({
   const [editing, setEditing] = useState<InvoiceRecord | null>(null);
   const [paying, setPaying] = useState<InvoiceRecord | null>(null);
   const [deleting, setDeleting] = useState<InvoiceRecord | null>(null);
+  const [writingOff, setWritingOff] = useState<InvoiceRecord | null>(null);
   const [viewing, setViewing] = useState<InvoiceRecord | null>(null);
   const [copiedImg, setCopiedImg] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
@@ -411,6 +418,8 @@ export function InvoicesWorkspace({
   });
 
   const [deleteReason, setDeleteReason] = useState("");
+  const [writeOffReason, setWriteOffReason] = useState("Member left gym");
+  const [writeOffMarkInactive, setWriteOffMarkInactive] = useState(true);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -419,6 +428,7 @@ export function InvoicesWorkspace({
         setEditing(null);
         setPaying(null);
         setDeleting(null);
+        setWritingOff(null);
         setViewing(null);
       }
     };
@@ -468,7 +478,7 @@ export function InvoicesWorkspace({
         supabase
           .from("invoices")
           .select(
-            "id, gym_id, member_id, membership_id, invoice_no, billing_date, subtotal, discount_amount, total_amount, paid_amount, status, notes, voided_at, void_reason, created_at, updated_at"
+            "id, gym_id, member_id, membership_id, invoice_no, billing_date, subtotal, discount_amount, total_amount, paid_amount, written_off_amount, written_off_at, written_off_reason, status, notes, voided_at, void_reason, created_at, updated_at"
           )
           .eq("gym_id", gym.id)
           .order("billing_date", { ascending: false })
@@ -529,6 +539,9 @@ export function InvoicesWorkspace({
             discount_amount: Number(row.discount_amount || 0),
             total_amount: Number(row.total_amount || 0),
             paid_amount: Number(row.paid_amount || 0),
+            written_off_amount: Number(row.written_off_amount || 0),
+            written_off_at: row.written_off_at,
+            written_off_reason: row.written_off_reason,
             status: row.status as InvoiceRecord["status"],
             notes: row.notes,
             voided_at: row.voided_at,
@@ -564,7 +577,23 @@ export function InvoicesWorkspace({
     const rq = q.startsWith("#") ? q.slice(1) : q;
     return invoices.filter((inv) => {
       if (!isOwner && inv.status === "void") return false;
-      if (statusFilter !== "all" && inv.status !== statusFilter) return false;
+      const bal = getInvoiceBalance(inv);
+      const woAmt = Number(inv.written_off_amount || 0);
+      if (
+        statusFilter === "written_off" &&
+        !(woAmt > 0 && inv.status !== "void")
+      ) {
+        return false;
+      }
+      if (
+        statusFilter !== "all" &&
+        statusFilter !== "written_off" &&
+        (inv.status !== statusFilter ||
+          ((statusFilter === "unpaid" || statusFilter === "partial") &&
+            bal <= 0))
+      ) {
+        return false;
+      }
       if (!allTime && monthFilter) {
         const bDate = toDateStr(inv.billing_date, "");
         if (!bDate.startsWith(monthFilter)) return false;
@@ -659,7 +688,7 @@ export function InvoicesWorkspace({
         voidedCount++;
         continue;
       }
-      pendingBalance += Math.max(0, inv.total_amount - inv.paid_amount);
+      pendingBalance += getInvoiceBalance(inv);
     }
 
     return {
@@ -700,7 +729,7 @@ export function InvoicesWorkspace({
 
   const openPayModal = (inv: InvoiceRecord) => {
     setFormError("");
-    const remaining = Math.max(0, inv.total_amount - inv.paid_amount);
+    const remaining = getInvoiceBalance(inv);
     setPayForm({
       amount: String(remaining),
       paid_on: todayStr,
@@ -857,7 +886,7 @@ export function InvoicesWorkspace({
     if (!paying) return;
     setFormError("");
     const amt = Number(payForm.amount || 0);
-    const remaining = Math.max(0, paying.total_amount - paying.paid_amount);
+    const remaining = getInvoiceBalance(paying);
     if (!Number.isFinite(amt) || amt <= 0 || amt > remaining) {
       setFormError(`Enter an amount between 1 and ${remaining}.`);
       return;
@@ -899,7 +928,9 @@ export function InvoicesWorkspace({
                 dedupeKey: buildNotificationDedupeKey(
                   paying.member_id,
                   "payment_confirmation",
-                  String(data.result?.payment_id || `${paying.id}:${newPaidTotal}`)
+                  String(
+                    data.result?.payment_id || `${paying.id}:${newPaidTotal}`
+                  )
                 ),
                 message: buildPaymentConfirmationMessage({
                   gymName,
@@ -951,6 +982,41 @@ export function InvoicesWorkspace({
     }
   };
 
+  const handleWriteOffSubmit = async () => {
+    if (!writingOff) return;
+    setFormError("");
+    setSaving(true);
+    try {
+      const res = await fetch("/api/gym", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "write_off_due",
+          invoice_id: writingOff.id,
+          mark_inactive: writeOffMarkInactive,
+          reason: writeOffReason.trim() || "Member left gym with unpaid dues",
+        }),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        setFormError(data.error || "Could not write off due.");
+        return;
+      }
+      const amt = Number(data.written_off_amount || 0);
+      setWritingOff(null);
+      await refreshData();
+      router.refresh();
+      setToast({
+        tone: "success",
+        text: `Written off ${formatCurrency(amt)} (not counted in profit — kept in History)`,
+      });
+    } catch {
+      setFormError("Network error. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleOpenWhatsAppFromReceipt = async (inv: InvoiceRecord) => {
     const phone = inv.members?.phone;
     if (!phone) {
@@ -961,8 +1027,7 @@ export function InvoicesWorkspace({
       return;
     }
 
-    const dueBal =
-      inv.status === "void" ? 0 : Math.max(0, inv.total_amount - inv.paid_amount);
+    const dueBal = getInvoiceBalance(inv);
     const invPayments = paymentsByInvoice.get(inv.id) || [];
     const latestCompletedPay = invPayments.find(
       (p) => (p.status || "completed") === "completed"
@@ -1045,8 +1110,12 @@ export function InvoicesWorkspace({
     if (!win) return;
     const logoUrl = `${window.location.origin}/logo.png`;
     const items = inv.invoice_items || [];
-    const dueBal =
-      inv.status === "void" ? 0 : Math.max(0, inv.total_amount - inv.paid_amount);
+    const dueBal = getInvoiceBalance(inv);
+    const writtenOffAmt = Number(inv.written_off_amount || 0);
+    const statusLabel =
+      inv.status !== "void" && writtenOffAmt > 0 && dueBal === 0
+        ? "WRITTEN OFF"
+        : inv.status.toUpperCase();
 
     const itemRowsHtml = items
       .map(
@@ -1089,13 +1158,14 @@ export function InvoicesWorkspace({
   <div class="row"><span>Date:</span><span>${escapeHtml(formatDateDMY(inv.billing_date))}</span></div>
   ${inv.members?.reg_no ? `<div class="row"><span>Reg #:</span><span class="bold">#${inv.members.reg_no}</span></div>` : ""}
   <div class="row"><span>Member:</span><span class="bold">${escapeHtml(inv.members?.full_name || "Member")}</span></div>
-  <div class="row"><span>Status:</span><span class="bold">${escapeHtml(inv.status.toUpperCase())}</span></div>
+  <div class="row"><span>Status:</span><span class="bold">${escapeHtml(statusLabel)}</span></div>
   <div class="line"></div>
   ${itemRowsHtml}
   <div class="line"></div>
   ${inv.discount_amount > 0 ? `<div class="row"><span>Subtotal:</span><span>Rs. ${inv.subtotal.toLocaleString("en-US")}</span></div><div class="row"><span>Discount:</span><span>-Rs. ${inv.discount_amount.toLocaleString("en-US")}</span></div>` : ""}
   <div class="row total"><span>GRAND TOTAL:</span><span>Rs. ${inv.total_amount.toLocaleString("en-US")}</span></div>
   <div class="row"><span>Amount Paid:</span><span class="bold">Rs. ${inv.paid_amount.toLocaleString("en-US")}</span></div>
+  ${writtenOffAmt > 0 ? `<div class="row"><span>Written Off:</span><span>Rs. ${writtenOffAmt.toLocaleString("en-US")}</span></div>` : ""}
   <div class="row"><span>Balance Due:</span><span>Rs. ${dueBal.toLocaleString("en-US")}</span></div>
   <div class="line"></div>
   <div class="policy">
@@ -1120,8 +1190,10 @@ export function InvoicesWorkspace({
       const rowH = 22;
       const itemsH = Math.max(1, items.length) * rowH;
       const discountExtra = inv.discount_amount > 0 ? 22 : 0;
+      const writtenOffAmt = Number(inv.written_off_amount || 0);
+      const writtenOffExtra = writtenOffAmt > 0 ? 20 : 0;
       const width = 400;
-      const height = 560 + itemsH + discountExtra;
+      const height = 560 + itemsH + discountExtra + writtenOffExtra;
       const scale = 2;
 
       const canvas = document.createElement("canvas");
@@ -1189,6 +1261,12 @@ export function InvoicesWorkspace({
         ctx.fillText(val, width - 26, py);
       };
 
+      const dueBal = getInvoiceBalance(inv);
+      const statusLabel =
+        inv.status !== "void" && writtenOffAmt > 0 && dueBal === 0
+          ? "WRITTEN OFF"
+          : inv.status.toUpperCase();
+
       drawDash(y);
       y += 22;
       drawPair("Invoice #", inv.invoice_no, y, true);
@@ -1201,7 +1279,7 @@ export function InvoicesWorkspace({
       }
       drawPair("Member", inv.members?.full_name || "Member", y, true);
       y += 20;
-      drawPair("Status", inv.status.toUpperCase(), y, true);
+      drawPair("Status", statusLabel, y, true);
       y += 14;
       drawDash(y);
       y += 22;
@@ -1245,13 +1323,28 @@ export function InvoicesWorkspace({
       );
       y += 52;
 
-      drawPair("Amount Paid", `Rs. ${inv.paid_amount.toLocaleString("en-US")}`, y, true);
+      drawPair(
+        "Amount Paid",
+        `Rs. ${inv.paid_amount.toLocaleString("en-US")}`,
+        y,
+        true
+      );
       y += 20;
-      const dueBal =
-        inv.status === "void" ? 0 : Math.max(0, inv.total_amount - inv.paid_amount);
+      if (writtenOffAmt > 0) {
+        drawPair(
+          "Written Off",
+          `Rs. ${writtenOffAmt.toLocaleString("en-US")}`,
+          y
+        );
+        y += 20;
+      }
       drawPair(
         "Balance Due",
-        dueBal > 0 ? `Rs. ${dueBal.toLocaleString("en-US")}` : "Rs. 0 (Paid)",
+        dueBal > 0
+          ? `Rs. ${dueBal.toLocaleString("en-US")}`
+          : writtenOffAmt > 0
+          ? "Rs. 0 (W/O)"
+          : "Rs. 0 (Paid)",
         y,
         true
       );
@@ -1302,14 +1395,15 @@ export function InvoicesWorkspace({
     if (status === "partial")
       return "bg-amber-500/15 text-amber-400 border-amber-500/30";
     if (status === "void")
-      return "bg-zinc-500/20 text-zinc-400 border-zinc-500/30 line-through";
+      return "bg-zinc-500/20 text-zinc-500 dark:text-zinc-400 border-zinc-500/30 line-through";
     return "bg-red-500/15 text-red-700 dark:text-red-400 border-red-500/35";
   };
 
-  const statusOptions: ReadonlyArray<"all" | "paid" | "partial" | "unpaid" | "void"> =
-    isOwner
-      ? ["all", "paid", "partial", "unpaid", "void"]
-      : ["all", "paid", "partial", "unpaid"];
+  const statusOptions: ReadonlyArray<
+    "all" | "paid" | "partial" | "unpaid" | "written_off" | "void"
+  > = isOwner
+    ? ["all", "paid", "partial", "unpaid", "written_off", "void"]
+    : ["all", "paid", "partial", "unpaid"];
 
   const renderInvoiceSection = ({
     sectionKey,
@@ -1371,10 +1465,10 @@ export function InvoicesWorkspace({
           <tbody>
             {rows.length > 0 ? (
               rows.map((inv) => {
-                const balance =
-                  inv.status === "void"
-                    ? 0
-                    : Math.max(0, inv.total_amount - inv.paid_amount);
+                const balance = getInvoiceBalance(inv);
+                const writtenOffAmt = Number(inv.written_off_amount || 0);
+                const isWrittenOff =
+                  inv.status !== "void" && writtenOffAmt > 0 && balance === 0;
                 const mem = inv.members;
                 const invPayments = paymentsByInvoice.get(inv.id) || [];
                 const latestCompletedPay = invPayments.find(
@@ -1434,6 +1528,11 @@ export function InvoicesWorkspace({
                           Void: {inv.void_reason}
                         </div>
                       )}
+                      {isOwner && writtenOffAmt > 0 && inv.written_off_reason && (
+                        <div className="text-[10px] text-zinc-500 dark:text-zinc-400 mt-1">
+                          W/O: {inv.written_off_reason}
+                        </div>
+                      )}
                     </td>
                     <td className="p-3 text-xs space-y-1">
                       {(inv.invoice_items || []).map((it, idx) => {
@@ -1488,6 +1587,11 @@ export function InvoicesWorkspace({
                       <div className="text-green-700 dark:text-green-400">
                         Paid: {formatCurrency(inv.paid_amount)}
                       </div>
+                      {writtenOffAmt > 0 && (
+                        <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          Written off: {formatCurrency(writtenOffAmt)}
+                        </div>
+                      )}
                       {balance > 0 && (
                         <div className="text-amber-400 font-semibold">
                           Due: {formatCurrency(balance)}
@@ -1496,11 +1600,13 @@ export function InvoicesWorkspace({
                     </td>
                     <td className="p-3">
                       <span
-                        className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold border uppercase ${statusBadge(
-                          inv.status
-                        )}`}
+                        className={`inline-block px-2 py-0.5 rounded-full text-[11px] font-semibold border uppercase ${
+                          isWrittenOff
+                            ? "bg-zinc-500/15 text-zinc-700 dark:text-zinc-300 border-zinc-500/35"
+                            : statusBadge(inv.status)
+                        }`}
                       >
-                        {inv.status}
+                        {isWrittenOff ? "written off" : inv.status}
                       </span>
                     </td>
                     <td className="p-3">
@@ -1552,14 +1658,33 @@ export function InvoicesWorkspace({
                             />
                           )}
 
-                        {isOwner && inv.status !== "void" && (
+                        {isOwner &&
+                          inv.status !== "void" &&
+                          writtenOffAmt === 0 && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(inv)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-500/30 text-blue-400 hover:bg-blue-500/10"
+                            >
+                              <Edit3 className="h-3 w-3" />
+                              Edit
+                            </button>
+                          )}
+
+                        {isOwner && inv.status !== "void" && balance > 0 && (
                           <button
                             type="button"
-                            onClick={() => openEditModal(inv)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-blue-500/30 text-blue-400 hover:bg-blue-500/10"
+                            onClick={() => {
+                              setFormError("");
+                              setWriteOffReason("Member left gym");
+                              setWriteOffMarkInactive(true);
+                              setWritingOff(inv);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-zinc-500/40 bg-zinc-500/10 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-500/20"
+                            title="Remove unpaid due from Dues & Pending Balance — keep in History"
                           >
-                            <Edit3 className="h-3 w-3" />
-                            Edit
+                            <UserX className="h-3 w-3" />
+                            Write Off
                           </button>
                         )}
 
@@ -1610,7 +1735,7 @@ export function InvoicesWorkspace({
           <p className="text-sm text-muted-foreground mt-0.5">
             One combined invoice per billing event.{" "}
             {isOwner
-              ? "As Owner, you can edit or delete invoices with full audit history."
+              ? "As Owner, you can edit, write off unpaid dues, or delete invoices with full audit history."
               : "Staff can create invoices and collect payments."}
           </p>
         </div>
@@ -1676,7 +1801,7 @@ export function InvoicesWorkspace({
                     : "bg-background hover:bg-muted text-muted-foreground"
                 }`}
               >
-                {st}
+                {st.replace("_", " ")}
               </button>
             ))}
 
@@ -1737,7 +1862,8 @@ export function InvoicesWorkspace({
               id: "regular" as const,
               label: "Gym & Registration",
               count: categoryGroups.regular.length,
-              activeClass: "bg-zinc-700 text-white border-zinc-700 dark:bg-zinc-200 dark:text-zinc-950 dark:border-zinc-200",
+              activeClass:
+                "bg-zinc-700 text-white border-zinc-700 dark:bg-zinc-200 dark:text-zinc-950 dark:border-zinc-200",
             },
             {
               id: "morning" as const,
@@ -1806,7 +1932,8 @@ export function InvoicesWorkspace({
                 {formatCurrency(categoryGroups.morningTotal)}
               </span>
             ),
-            emptyText: "No Morning PT or Morning Class invoices match this filter.",
+            emptyText:
+              "No Morning PT or Morning Class invoices match this filter.",
           })}
 
         {(categoryFilter === "all" || categoryFilter === "evening") &&
@@ -1866,7 +1993,7 @@ export function InvoicesWorkspace({
                 ))
               ) : (
                 <div className="p-6 text-center text-xs text-muted-foreground">
-                  No invoice edits or deletions recorded yet.
+                  No invoice edits, write-offs, or deletions recorded yet.
                 </div>
               )}
             </div>
@@ -2004,7 +2131,9 @@ export function InvoicesWorkspace({
             <InvoiceFeeFields form={editFees} onChange={setEditFees} />
 
             <Field
-              label={`Adjust Paid Amount (current: ${formatCurrency(editing.paid_amount)})`}
+              label={`Adjust Paid Amount (current: ${formatCurrency(
+                editing.paid_amount
+              )})`}
             >
               <input
                 type="number"
@@ -2072,7 +2201,7 @@ export function InvoicesWorkspace({
         <Modal
           title={`Record Payment — ${paying.invoice_no}`}
           subtitle={`Remaining balance: ${formatCurrency(
-            Math.max(0, paying.total_amount - paying.paid_amount)
+            getInvoiceBalance(paying)
           )}`}
           onClose={() => setPaying(null)}
         >
@@ -2084,7 +2213,7 @@ export function InvoicesWorkspace({
                   type="number"
                   required
                   min={1}
-                  max={Math.max(0, paying.total_amount - paying.paid_amount)}
+                  max={getInvoiceBalance(paying)}
                   value={payForm.amount}
                   onChange={(e) =>
                     setPayForm({ ...payForm, amount: e.target.value })
@@ -2192,6 +2321,59 @@ export function InvoicesWorkspace({
         </Modal>
       )}
 
+      {/* WRITE OFF UNPAID DUE MODAL (OWNER ONLY) */}
+      {writingOff && (
+        <Modal
+          title={`Write Off Due — ${writingOff.invoice_no}`}
+          subtitle={`Unpaid balance: ${formatCurrency(getInvoiceBalance(writingOff))}`}
+          onClose={() => setWritingOff(null)}
+        >
+          <div className="space-y-3">
+            {formError && <ErrorBox text={formError} />}
+            <p className="text-xs text-muted-foreground">
+              This removes the unpaid balance from{" "}
+              <strong>Pending Balance</strong> and <strong>Dues</strong> without
+              recording a payment—so it will <strong>NOT</strong> affect Received
+              Payments or Net Profit. It stays permanently in the member&apos;s{" "}
+              <strong>History</strong>.
+            </p>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={writeOffMarkInactive}
+                onChange={(e) => setWriteOffMarkInactive(e.target.checked)}
+              />
+              Also mark member Inactive (left gym)
+            </label>
+            <Field label="Reason (saved in Member History & Audit Trail)">
+              <input
+                value={writeOffReason}
+                onChange={(e) => setWriteOffReason(e.target.value)}
+                placeholder="e.g. Member left gym without paying"
+                className={inputCls}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setWritingOff(null)}
+                className="px-4 py-2 text-xs border rounded-lg hover:bg-muted"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleWriteOffSubmit}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-zinc-700 text-white hover:bg-zinc-600 disabled:opacity-60"
+              >
+                {saving ? "Processing..." : "Confirm Write Off"}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {/* RECEIPT PREVIEW MODAL */}
       {viewing && (
         <Modal
@@ -2271,14 +2453,21 @@ export function InvoicesWorkspace({
                     Rs. {viewing.paid_amount.toLocaleString("en-US")}
                   </span>
                 </div>
+                {Number(viewing.written_off_amount || 0) > 0 && (
+                  <div className="flex justify-between text-gray-600">
+                    <span>Written Off:</span>
+                    <span>
+                      Rs.{" "}
+                      {Number(viewing.written_off_amount || 0).toLocaleString(
+                        "en-US"
+                      )}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span>Balance Due:</span>
                   <span>
-                    Rs.{" "}
-                    {(viewing.status === "void"
-                      ? 0
-                      : Math.max(0, viewing.total_amount - viewing.paid_amount)
-                    ).toLocaleString("en-US")}
+                    Rs. {getInvoiceBalance(viewing).toLocaleString("en-US")}
                   </span>
                 </div>
               </div>
