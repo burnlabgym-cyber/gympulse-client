@@ -23,7 +23,7 @@ export default async function InvoicesPage() {
       supabase
         .from("invoices")
         .select(
-          "id, gym_id, member_id, membership_id, invoice_no, billing_date, subtotal, discount_amount, total_amount, paid_amount, status, notes, voided_at, void_reason, created_at, updated_at"
+          "id, gym_id, member_id, membership_id, invoice_no, billing_date, subtotal, discount_amount, total_amount, paid_amount, written_off_amount, written_off_at, written_off_reason, status, notes, voided_at, void_reason, created_at, updated_at"
         )
         .eq("gym_id", ctx.gym.id)
         .order("billing_date", { ascending: false })
@@ -102,6 +102,9 @@ export default async function InvoicesPage() {
       discount_amount: Number(row.discount_amount || 0),
       total_amount: Number(row.total_amount || 0),
       paid_amount: Number(row.paid_amount || 0),
+      written_off_amount: Number(row.written_off_amount || 0),
+      written_off_at: row.written_off_at,
+      written_off_reason: row.written_off_reason,
       status: row.status as InvoiceRecord["status"],
       notes: row.notes,
       voided_at: row.voided_at,
