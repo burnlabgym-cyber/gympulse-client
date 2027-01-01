@@ -24,13 +24,14 @@ const OWNER_ONLY_ACTIONS = new Set([
   "update_invoice",
   "void_invoice",
   "delete_invoice",
+  "write_off_due",
   "add_expense",
   "toggle_expense_paid",
   "delete_expense",
 ]);
 
 const MEMBER_SELECT =
-  "id, gym_id, reg_no, plan_id, full_name, father_husband_name, cnic, gender, phone, emergency_contact, address, join_date, registered_at, current_cycle_start, expiry_date, status, trainer_shift, class_enrolled, due_amount, registration_fee, grace_started_at, grace_ends_at, owner_decision_status, owner_decision_at, owner_decision_by, left_at, returned_at, created_at, plans(id, name, plan_type, duration_days, price)";
+  "id, gym_id, reg_no, plan_id, full_name, father_husband_name, cnic, gender, phone, emergency_contact, address, join_date, registered_at, current_cycle_start, expiry_date, status, trainer_shift, class_enrolled, due_amount, written_off_due, registration_fee, grace_started_at, grace_ends_at, owner_decision_status, owner_decision_at, owner_decision_by, left_at, returned_at, created_at, plans(id, name, plan_type, duration_days, price)";
 
 function str(val: unknown): string {
   return typeof val === "string" ? val : val == null ? "" : String(val);
@@ -1387,10 +1388,36 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "add_invoice_payment") {
+      const targetInvoiceId = str(body.invoice_id).trim();
+      const { data: payCheck } = await supabase
+        .from("invoices")
+        .select("total_amount, paid_amount, written_off_amount, status")
+        .eq("gym_id", gym.id)
+        .eq("id", targetInvoiceId)
+        .maybeSingle();
+
+      if (payCheck && payCheck.status !== "void") {
+        const collectible = Math.max(
+          0,
+          Number(payCheck.total_amount || 0) -
+            Number(payCheck.paid_amount || 0) -
+            Number(payCheck.written_off_amount || 0)
+        );
+        if (Number(body.amount || 0) > collectible) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: `Amount exceeds remaining collectible balance (Rs. ${collectible.toLocaleString("en-US")}).`,
+            },
+            { status: 400 }
+          );
+        }
+      }
+
       const { data: rpcRes, error } = await supabase.rpc(
         "add_payment_to_invoice",
         {
-          p_invoice_id: str(body.invoice_id).trim(),
+          p_invoice_id: targetInvoiceId,
           p_amount: Number(body.amount || 0),
           p_paid_on: /^\d{4}-\d{2}-\d{2}$/.test(str(body.paid_on))
             ? str(body.paid_on)
@@ -1407,11 +1434,30 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "update_invoice") {
+      const targetInvoiceId = str(body.invoice_id).trim();
+      const { data: woCheck } = await supabase
+        .from("invoices")
+        .select("written_off_amount")
+        .eq("gym_id", gym.id)
+        .eq("id", targetInvoiceId)
+        .maybeSingle();
+
+      if (Number(woCheck?.written_off_amount || 0) > 0) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "Cannot edit an invoice after its unpaid due has been written off.",
+          },
+          { status: 400 }
+        );
+      }
+
       const rawNewPaid = body.new_paid_amount;
       const { data: rpcRes, error } = await supabase.rpc(
         "update_invoice_with_audit",
         {
-          p_invoice_id: str(body.invoice_id).trim(),
+          p_invoice_id: targetInvoiceId,
           p_items: Array.isArray(body.items) ? body.items : [],
           p_discount_amount: Math.max(0, Number(body.discount_amount || 0)),
           p_notes: str(body.notes).trim() || null,
@@ -1557,6 +1603,364 @@ export async function POST(req: NextRequest) {
       });
 
       return NextResponse.json({ ok: true, deleted_id: invoiceId });
+    }
+
+    // ---------------------------------------------------------
+    // 8B. WRITE OFF UNPAID DUE (Owner Only — NO payment/revenue added)
+    // ---------------------------------------------------------
+    if (action === "write_off_due") {
+      const invoiceId = str(body.invoice_id).trim();
+      const memberIdInput = str(body.member_id).trim();
+      const reason =
+        str(body.reason).trim() || "Member left gym with unpaid dues";
+      const markInactive = Boolean(body.mark_inactive);
+      const nowIso = new Date().toISOString();
+
+      if (!invoiceId && !memberIdInput) {
+        return NextResponse.json(
+          { ok: false, error: "Missing member_id or invoice_id." },
+          { status: 400 }
+        );
+      }
+
+      // Case A: Write off a single invoice's unpaid remainder
+      if (invoiceId) {
+        const { data: inv, error: invFetchErr } = await supabase
+          .from("invoices")
+          .select(
+            "id, gym_id, member_id, invoice_no, total_amount, paid_amount, written_off_amount, status"
+          )
+          .eq("gym_id", gym.id)
+          .eq("id", invoiceId)
+          .maybeSingle();
+
+        if (invFetchErr || !inv) {
+          return NextResponse.json(
+            { ok: false, error: invFetchErr?.message || "Invoice not found." },
+            { status: 404 }
+          );
+        }
+        if (inv.status === "void") {
+          return NextResponse.json(
+            { ok: false, error: "Cannot write off a voided invoice." },
+            { status: 400 }
+          );
+        }
+
+        const prevWo = Number(inv.written_off_amount || 0);
+        const remaining = Math.max(
+          0,
+          Number(inv.total_amount || 0) - Number(inv.paid_amount || 0) - prevWo
+        );
+        if (remaining <= 0) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: "This invoice has no pending due left to write off.",
+            },
+            { status: 400 }
+          );
+        }
+
+        const { error: invUpdErr } = await supabase
+          .from("invoices")
+          .update({
+            written_off_amount: prevWo + remaining,
+            written_off_at: nowIso,
+            written_off_reason: reason,
+            updated_at: nowIso,
+          })
+          .eq("gym_id", gym.id)
+          .eq("id", inv.id);
+
+        if (invUpdErr) {
+          return NextResponse.json(
+            { ok: false, error: invUpdErr.message },
+            { status: 400 }
+          );
+        }
+
+        let updatedMember: MemberRecord | null = null;
+        if (inv.member_id) {
+          const { data: mem } = await supabase
+            .from("members")
+            .select("id, full_name, due_amount, written_off_due, status")
+            .eq("gym_id", gym.id)
+            .eq("id", inv.member_id)
+            .maybeSingle();
+
+          if (mem) {
+            const nextDue = Math.max(
+              0,
+              Number(mem.due_amount || 0) - remaining
+            );
+            const nextWoDue = Number(mem.written_off_due || 0) + remaining;
+            const memPatch: Record<string, unknown> = {
+              due_amount: nextDue,
+              written_off_due: nextWoDue,
+              updated_at: nowIso,
+            };
+
+            const shouldDeactivate =
+              markInactive && (mem.status || "active") !== "inactive";
+            if (shouldDeactivate) {
+              memPatch.status = "inactive";
+              memPatch.left_at = nowIso;
+              memPatch.owner_decision_status = "marked_inactive";
+              memPatch.owner_decision_at = nowIso;
+              memPatch.owner_decision_by = user.id;
+            }
+
+            const { error: memUpdErr } = await supabase
+              .from("members")
+              .update(memPatch)
+              .eq("gym_id", gym.id)
+              .eq("id", mem.id);
+
+            if (memUpdErr) {
+              return NextResponse.json(
+                { ok: false, error: memUpdErr.message },
+                { status: 400 }
+              );
+            }
+
+            if (shouldDeactivate) {
+              await supabase
+                .from("memberships")
+                .update({ status: "inactive", updated_at: nowIso })
+                .eq("gym_id", gym.id)
+                .eq("member_id", mem.id)
+                .eq("is_current", true);
+            }
+
+            await supabase.from("member_history").insert({
+              gym_id: gym.id,
+              member_id: mem.id,
+              event_type: "due_written_off",
+              title: "Unpaid Due Written Off (Member Left)",
+              description: `Rs. ${remaining.toLocaleString("en-US")} written off on ${
+                inv.invoice_no
+              } — NOT counted in Revenue or Net Profit.${
+                shouldDeactivate ? " Member marked Inactive." : ""
+              } Reason: ${reason}`,
+              metadata: {
+                invoice_id: inv.id,
+                invoice_no: inv.invoice_no,
+                written_off_amount: remaining,
+                marked_inactive: shouldDeactivate,
+                reason,
+              },
+              actor_id: user.id,
+              actor_email: user.email,
+              occurred_at: nowIso,
+            });
+
+            const { data: fullMem } = await supabase
+              .from("members")
+              .select(MEMBER_SELECT)
+              .eq("id", mem.id)
+              .single();
+            updatedMember = (fullMem || null) as MemberRecord | null;
+          }
+        }
+
+        await supabase.from("audit_logs").insert({
+          gym_id: gym.id,
+          entity_type: "invoice",
+          entity_id: inv.id,
+          action: "due_written_off",
+          old_data: {
+            invoice_no: inv.invoice_no,
+            total_amount: inv.total_amount,
+            paid_amount: inv.paid_amount,
+            written_off_amount: prevWo,
+          },
+          new_data: {
+            written_off_amount: prevWo + remaining,
+            amount_removed: remaining,
+            marked_inactive: markInactive,
+          },
+          reason,
+          actor_id: user.id,
+          actor_email: user.email,
+        });
+
+        return NextResponse.json({
+          ok: true,
+          invoice_id: inv.id,
+          written_off_amount: remaining,
+          member: updatedMember,
+        });
+      }
+
+      // Case B: Write off all pending dues for a member (invoices + any old/manual due_amount)
+      const { data: mem } = await supabase
+        .from("members")
+        .select("id, full_name, due_amount, written_off_due, status")
+        .eq("gym_id", gym.id)
+        .eq("id", memberIdInput)
+        .maybeSingle();
+
+      if (!mem) {
+        return NextResponse.json(
+          { ok: false, error: "Member not found." },
+          { status: 404 }
+        );
+      }
+
+      const { data: memberInvs, error: invListErr } = await supabase
+        .from("invoices")
+        .select(
+          "id, invoice_no, total_amount, paid_amount, written_off_amount, status"
+        )
+        .eq("gym_id", gym.id)
+        .eq("member_id", mem.id)
+        .neq("status", "void");
+
+      if (invListErr) {
+        return NextResponse.json(
+          { ok: false, error: invListErr.message },
+          { status: 400 }
+        );
+      }
+
+      const openInvs = (memberInvs || [])
+        .map((inv) => {
+          const prevWo = Number(inv.written_off_amount || 0);
+          const rem = Math.max(
+            0,
+            Number(inv.total_amount || 0) - Number(inv.paid_amount || 0) - prevWo
+          );
+          return { ...inv, prevWo, rem };
+        })
+        .filter((inv) => inv.rem > 0);
+
+      const invoicesRemTotal = openInvs.reduce((s, inv) => s + inv.rem, 0);
+      const currentDue = Math.max(0, Number(mem.due_amount || 0));
+      const totalWrittenOff = Math.max(invoicesRemTotal, currentDue);
+
+      if (totalWrittenOff <= 0) {
+        return NextResponse.json(
+          { ok: false, error: "This member has no pending due to write off." },
+          { status: 400 }
+        );
+      }
+
+      for (const inv of openInvs) {
+        const { error: invErr } = await supabase
+          .from("invoices")
+          .update({
+            written_off_amount: inv.prevWo + inv.rem,
+            written_off_at: nowIso,
+            written_off_reason: reason,
+            updated_at: nowIso,
+          })
+          .eq("gym_id", gym.id)
+          .eq("id", inv.id);
+
+        if (invErr) {
+          return NextResponse.json(
+            { ok: false, error: invErr.message },
+            { status: 400 }
+          );
+        }
+      }
+
+      const shouldDeactivate =
+        markInactive && (mem.status || "active") !== "inactive";
+      const memPatch: Record<string, unknown> = {
+        due_amount: 0,
+        written_off_due: Number(mem.written_off_due || 0) + totalWrittenOff,
+        updated_at: nowIso,
+      };
+      if (shouldDeactivate) {
+        memPatch.status = "inactive";
+        memPatch.left_at = nowIso;
+        memPatch.owner_decision_status = "marked_inactive";
+        memPatch.owner_decision_at = nowIso;
+        memPatch.owner_decision_by = user.id;
+      }
+
+      const { error: memUpdErr } = await supabase
+        .from("members")
+        .update(memPatch)
+        .eq("gym_id", gym.id)
+        .eq("id", mem.id);
+
+      if (memUpdErr) {
+        return NextResponse.json(
+          { ok: false, error: memUpdErr.message },
+          { status: 400 }
+        );
+      }
+
+      if (shouldDeactivate) {
+        await supabase
+          .from("memberships")
+          .update({ status: "inactive", updated_at: nowIso })
+          .eq("gym_id", gym.id)
+          .eq("member_id", mem.id)
+          .eq("is_current", true);
+      }
+
+      const invNos = openInvs.map((inv) => inv.invoice_no).join(", ");
+      await supabase.from("member_history").insert({
+        gym_id: gym.id,
+        member_id: mem.id,
+        event_type: "due_written_off",
+        title: "Unpaid Due Written Off (Member Left)",
+        description: `Rs. ${totalWrittenOff.toLocaleString("en-US")} written off${
+          invNos ? ` (${invNos})` : ""
+        } — NOT counted in Revenue or Net Profit.${
+          shouldDeactivate ? " Member marked Inactive." : ""
+        } Reason: ${reason}`,
+        metadata: {
+          invoices: openInvs.map((i) => ({
+            invoice_id: i.id,
+            invoice_no: i.invoice_no,
+            amount: i.rem,
+          })),
+          written_off_amount: totalWrittenOff,
+          marked_inactive: shouldDeactivate,
+          reason,
+        },
+        actor_id: user.id,
+        actor_email: user.email,
+        occurred_at: nowIso,
+      });
+
+      await supabase.from("audit_logs").insert({
+        gym_id: gym.id,
+        entity_type: "member",
+        entity_id: mem.id,
+        action: "due_written_off",
+        old_data: {
+          due_amount: mem.due_amount,
+          status: mem.status,
+          written_off_due: mem.written_off_due || 0,
+        },
+        new_data: {
+          due_amount: 0,
+          written_off_due: Number(mem.written_off_due || 0) + totalWrittenOff,
+          amount_removed: totalWrittenOff,
+          marked_inactive: shouldDeactivate,
+        },
+        reason,
+        actor_id: user.id,
+        actor_email: user.email,
+      });
+
+      const { data: fullMem } = await supabase
+        .from("members")
+        .select(MEMBER_SELECT)
+        .eq("id", mem.id)
+        .single();
+
+      return NextResponse.json({
+        ok: true,
+        written_off_amount: totalWrittenOff,
+        member: fullMem as MemberRecord,
+      });
     }
 
     // ---------------------------------------------------------
